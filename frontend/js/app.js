@@ -138,8 +138,9 @@ async function loadAllData() {
         loadHistory(),
         loadTodayHistory(),
     ]);
-    // Re-renderiza cards do dashboard com histórico de hoje + próximos horários já carregados
+    // Re-renderiza cards do dashboard com histórico de hoje + próximos horários + autonomia já carregados
     renderPetCards();
+    renderFoodLevels();
     // Mostra email do usuário após carregar dados
     loadUserEmail();
 }
@@ -226,15 +227,99 @@ async function loadHistory() {
         if (petId) params.pet_id = petId;
         params.days = days;
 
-        const result = await api.getHistory(params);
+        const [result, statsResult] = await Promise.all([
+            api.getHistory(params),
+            api.getFeedStats(params).catch(() => null),
+        ]);
         if (result.success) {
             state.history = result.data;
             renderHistoryList();
+        }
+        if (statsResult && statsResult.success) {
+            renderHistoryStats(statsResult.data);
         }
     } catch (error) {
         console.error('[HISTORY] Erro ao carregar:', error);
         showToast('Erro ao carregar histórico', 'error');
     }
+}
+
+async function exportHistoryCsv() {
+    try {
+        const deviceId = document.getElementById('historyDeviceFilter')?.value || null;
+        const petId = document.getElementById('historyPetFilter')?.value || null;
+        const days = document.getElementById('historyDaysFilter')?.value || 7;
+        const params = { days };
+        if (deviceId) params.device_id = deviceId;
+        if (petId) params.pet_id = petId;
+
+        const blob = await api.downloadHistoryCsv(params);
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `petfeeder-historico-${days}d.csv`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        showToast('Histórico exportado em CSV!', 'success');
+    } catch (error) {
+        console.error('[CSV] Erro ao exportar:', error);
+        showToast('Erro ao exportar CSV', 'error');
+    }
+}
+
+function renderHistoryStats(stats) {
+    const card = document.getElementById('historyStatsCard');
+    const container = document.getElementById('historyStatsContent');
+    if (!card || !container || !stats) return;
+
+    const daily = Array.isArray(stats.daily) ? stats.daily : [];
+    if (daily.length === 0) {
+        card.style.display = 'none';
+        return;
+    }
+
+    // Exibe últimos 14 dias no gráfico para manter boa leitura no mobile
+    const chartDays = daily.slice(-14);
+    const maxGrams = Math.max(10, ...chartDays.map(d => Number(d.total_grams || 0)));
+    const barsHtml = chartDays.map(d => {
+        const grams = Math.round(Number(d.total_grams || 0));
+        const pct = Math.max(grams > 0 ? 8 : 2, Math.round((grams / maxGrams) * 100));
+        const parts = String(d.date || '').split('-');
+        const label = parts.length === 3 ? `${parts[2]}/${parts[1]}` : d.date;
+        return `
+            <div class="chart-bar-col" title="${esc(label)}: ${grams}g (${Number(d.feedings || 0)} refeições)">
+                <span class="chart-bar-val">${grams > 0 ? `${grams}g` : ''}</span>
+                <div class="chart-bar-track">
+                    <div class="chart-bar-fill ${grams === 0 ? 'empty' : ''}" style="height: ${pct}%"></div>
+                </div>
+                <span class="chart-bar-label">${esc(label)}</span>
+            </div>
+        `;
+    }).join('');
+
+    container.innerHTML = `
+        <div class="stats-summary-grid">
+            <div class="stat-box">
+                <span class="stat-label">Total (${Number(stats.days || 7)}d)</span>
+                <strong class="stat-value">${Math.round(Number(stats.total_grams || 0))} g</strong>
+            </div>
+            <div class="stat-box">
+                <span class="stat-label">Média diária</span>
+                <strong class="stat-value">${Number(stats.avg_daily_grams || 0).toLocaleString('pt-BR', { maximumFractionDigits: 1 })} g/dia</strong>
+            </div>
+            <div class="stat-box">
+                <span class="stat-label">Refeições</span>
+                <strong class="stat-value">${Number(stats.total_feedings || 0)}</strong>
+            </div>
+        </div>
+        <figure class="history-chart-figure">
+            <figcaption class="history-chart-caption">Consumo diário (g)</figcaption>
+            <div class="history-chart-bars">${barsHtml}</div>
+        </figure>
+    `;
+    card.style.display = 'block';
 }
 
 async function refreshData() {
@@ -363,6 +448,31 @@ function updateDeviceStatus(deviceId, status) {
 // RENDERING
 // ===================================
 
+// Estima o consumo diário (g/dia) de um dispositivo a partir dos horários ativos
+// ou da soma das metas diárias dos pets vinculados.
+function estimateDeviceDailyGrams(device) {
+    const devSchedules = (state.schedules || []).filter(
+        s => (s.device_id === device.id || s.device_id === device.device_id) && (s.enabled === 1 || s.enabled === true)
+    );
+    if (devSchedules.length > 0) {
+        let weeklyGrams = 0;
+        for (const s of devSchedules) {
+            let daysCount = 7;
+            if (Array.isArray(s.days) && s.days.length > 0) {
+                daysCount = s.days.length;
+            } else if (typeof s.days_of_week === 'string' && s.days_of_week.trim()) {
+                const parsed = s.days_of_week.split(',').filter(Boolean);
+                if (parsed.length > 0) daysCount = parsed.length;
+            }
+            weeklyGrams += Number(s.amount || 0) * Math.min(7, daysCount);
+        }
+        return Math.round(weeklyGrams / 7);
+    }
+
+    const devPets = (state.pets || []).filter(p => p.device_id === device.id || p.device_id === device.device_id);
+    return Math.round(devPets.reduce((sum, p) => sum + Number(p.daily_goal || 0), 0));
+}
+
 // Render food levels for all devices
 function renderFoodLevels() {
     const container = document.getElementById('foodLevelContainer');
@@ -379,6 +489,8 @@ function renderFoodLevels() {
         return;
     }
 
+    const DEFAULT_TANK_CAPACITY_G = 1500; // capacidade típica de referência (1,5 kg)
+
     container.innerHTML = state.devices.map(device => {
         const status = state.deviceStatus[device.device_id] || {};
         const isOnline = device.status === 'online' || device.is_online || device.online;
@@ -390,6 +502,28 @@ function renderFoodLevels() {
         const levelText = level !== null ? `${level}%` : 'Aguardando...';
         const distText = distCm !== null ? ` (${distCm.toLocaleString('pt-BR', { maximumFractionDigits: 1 })} cm)` : '';
         const lastSeen = status.lastSeen ? formatTimeAgo(status.lastSeen) : 'Nunca';
+
+        const dailyGrams = estimateDeviceDailyGrams(device);
+        let autonomyHtml = '';
+        if (dailyGrams > 0 && level !== null) {
+            const estRemainingG = Math.round((level / 100) * DEFAULT_TANK_CAPACITY_G);
+            const estDays = estRemainingG / dailyGrams;
+            const daysText = estDays < 1 ? 'menos de 1 dia' : `~${Math.round(estDays)} ${Math.round(estDays) === 1 ? 'dia' : 'dias'}`;
+            const warnClass = estDays < 2 ? 'autonomy-low' : 'autonomy-ok';
+            autonomyHtml = `
+                <div class="food-autonomy ${warnClass}" title="Estimativa com base em reservatório de ${DEFAULT_TANK_CAPACITY_G}g e rotina de ${dailyGrams}g/dia">
+                    <i class="fas fa-hourglass-half"></i>
+                    <span>Rotina: <strong>${dailyGrams}g/dia</strong> · Autonomia estimada: <strong>${daysText}</strong></span>
+                </div>
+            `;
+        } else if (dailyGrams > 0) {
+            autonomyHtml = `
+                <div class="food-autonomy autonomy-ok">
+                    <i class="fas fa-calendar-day"></i>
+                    <span>Consumo programado: <strong>${dailyGrams}g/dia</strong></span>
+                </div>
+            `;
+        }
 
         return `
             <div class="food-level-item">
@@ -412,6 +546,7 @@ function renderFoodLevels() {
                         ${level !== null && level > 15 ? `<span class="food-level-text">${level}%</span>` : ''}
                     </div>
                 </div>
+                ${autonomyHtml}
                 <div class="food-level-info">
                     <span><i class="fas fa-clock"></i> Atualizado: ${lastSeen}</span>
                     <span><i class="fas fa-wifi"></i> ${isOnline ? 'Online' : 'Offline'}</span>

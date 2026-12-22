@@ -133,7 +133,12 @@
 
         <!-- History Tab -->
         <div id="historyTab" class="tab-content">
-            <h2>Histórico de Alimentação</h2>
+            <div class="section-header">
+                <h2>Histórico de Alimentação</h2>
+                <button type="button" class="btn btn-secondary" onclick="exportHistoryCsv()">
+                    <i class="fas fa-file-csv"></i> Exportar CSV
+                </button>
+            </div>
 
             <div class="filters">
                 <select id="historyDeviceFilter" onchange="loadHistory()">
@@ -147,6 +152,11 @@
                     <option value="30">Últimos 30 dias</option>
                     <option value="90">Últimos 90 dias</option>
                 </select>
+            </div>
+
+            <!-- Resumo & Gráfico de Consumo -->
+            <div class="card" id="historyStatsCard" style="display: none;">
+                <div id="historyStatsContent"></div>
             </div>
 
             <div id="historyList">

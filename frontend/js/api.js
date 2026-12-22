@@ -257,6 +257,25 @@ class APIClient {
     return this.request('GET', `/feed/history?${queryString}`);
   }
 
+  async getFeedStats(params = {}) {
+    const queryString = new URLSearchParams(params).toString();
+    return this.request('GET', `/feed/stats?${queryString}`);
+  }
+
+  async downloadHistoryCsv(params = {}) {
+    const queryString = new URLSearchParams(params).toString();
+    const url = `${this.baseURL}/feed/history.csv${queryString ? '?' + queryString : ''}`;
+    const headers = {};
+    if (this.accessToken) {
+      headers['Authorization'] = `Bearer ${this.accessToken}`;
+    }
+    const response = await fetch(url, { headers });
+    if (!response.ok) {
+      throw new Error(`Erro ao exportar CSV (HTTP ${response.status})`);
+    }
+    return response.blob();
+  }
+
   async getSchedules(params = {}) {
     const queryString = new URLSearchParams(params).toString();
     return this.request('GET', `/schedules?${queryString}`);

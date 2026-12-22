@@ -341,6 +341,19 @@ async function j(method, path, body, headers = {}) {
   ok(r.data?.data?.ip === null, 'ip em formato inválido é descartado');
   ok(r.data?.data?.mode === 'unknown', 'mode em formato inválido vira "unknown"');
 
+  section('Estatísticas e exportação CSV do histórico');
+  r = await j('GET', '/api/feed/stats?days=7', undefined, auth);
+  ok(r.status === 200 && r.data?.success, 'GET /api/feed/stats retorna 200');
+  ok(Array.isArray(r.data?.data?.daily) && r.data.data.daily.length === 7, 'stats retorna série contínua de 7 dias');
+  ok(Number(r.data?.data?.total_feedings) >= 1 && Number(r.data?.data?.total_grams) > 0, 'stats contabiliza alimentações reais');
+
+  const csvRes = await fetch(BASE + '/api/feed/history.csv?days=7', { headers: auth });
+  const csvText = await csvRes.text();
+  ok(csvRes.status === 200, 'GET /api/feed/history.csv retorna 200');
+  ok((csvRes.headers.get('content-type') || '').includes('text/csv'), 'Content-Type é text/csv');
+  ok(csvText.includes('Data/Hora (ISO),Pet,Dispositivo,Quantidade (g),Origem'), 'CSV contém cabeçalho esperado');
+  ok(csvText.split(/\r?\n/).filter(Boolean).length >= 2, 'CSV contém registros reais de alimentação');
+
   section('Cabeçalhos de segurança');
   const headRes = await fetch(BASE + '/health');
   const csp = headRes.headers.get('content-security-policy');

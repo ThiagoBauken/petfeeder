@@ -1577,6 +1577,18 @@ function formatHistoryTimestamp(ts) {
   return ts.replace(' ', 'T') + 'Z';
 }
 
+function csvSafeCell(value) {
+  let str = String(value ?? '');
+  // Proteção anti-CSV-injection (Excel / Sheets formula injection)
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  if (/[",\r\n;]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
 // Histórico de alimentação
 app.get('/api/feed/history', authMiddleware, (req, res) => {
   queryFeedingHistory(req.userId, req.query || {}, (err, history) => {
@@ -1589,6 +1601,79 @@ app.get('/api/feed/history', authMiddleware, (req, res) => {
       timestamp: formatHistoryTimestamp(h.timestamp)
     }));
     res.json({ success: true, data: formattedHistory });
+  });
+});
+
+// Exportação CSV do histórico de alimentação (com BOM UTF-8 e anti-CSV-injection)
+app.get('/api/feed/history.csv', authMiddleware, (req, res) => {
+  const query = { ...(req.query || {}), limit: Math.min(2000, parseInt(req.query?.limit, 10) || 1000) };
+  queryFeedingHistory(req.userId, query, (err, history) => {
+    if (err) {
+      return res.status(500).json({ success: false, message: 'Erro ao exportar histórico' });
+    }
+    const header = ['Data/Hora (ISO)', 'Pet', 'Dispositivo', 'Quantidade (g)', 'Origem'];
+    const lines = [header.join(',')];
+    for (const h of history || []) {
+      const row = [
+        formatHistoryTimestamp(h.timestamp) || '',
+        h.pet_name || '',
+        h.device_name || h.device_id || '',
+        Number(h.amount || 0),
+        h.trigger || 'manual',
+      ];
+      lines.push(row.map(csvSafeCell).join(','));
+    }
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="petfeeder-historico.csv"');
+    res.send('\uFEFF' + lines.join('\r\n') + '\r\n');
+  });
+});
+
+// Estatísticas diárias de alimentação (gráfico de consumo dos últimos N dias)
+app.get('/api/feed/stats', authMiddleware, (req, res) => {
+  const days = Math.max(1, Math.min(90, parseInt(req.query?.days, 10) || 7));
+  const query = { ...(req.query || {}), days, limit: 2000 };
+  queryFeedingHistory(req.userId, query, (err, history) => {
+    if (err) {
+      return res.status(500).json({ success: false, message: 'Erro ao calcular estatísticas' });
+    }
+
+    const byDate = new Map();
+    const today = new Date();
+    for (let i = days - 1; i >= 0; i--) {
+      const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      byDate.set(key, { date: key, total_grams: 0, feedings: 0 });
+    }
+
+    let totalGrams = 0;
+    let totalFeedings = 0;
+    for (const h of history || []) {
+      const iso = formatHistoryTimestamp(h.timestamp);
+      const dt = iso ? new Date(iso) : null;
+      const amount = Number(h.amount || 0);
+      totalGrams += amount;
+      totalFeedings += 1;
+      if (dt && !isNaN(dt.getTime())) {
+        const key = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+        const bucket = byDate.get(key);
+        if (bucket) {
+          bucket.total_grams += amount;
+          bucket.feedings += 1;
+        }
+      }
+    }
+
+    res.json({
+      success: true,
+      data: {
+        days,
+        total_grams: Math.round(totalGrams),
+        total_feedings: totalFeedings,
+        avg_daily_grams: Math.round((totalGrams / days) * 10) / 10,
+        daily: Array.from(byDate.values()),
+      },
+    });
   });
 });
 
