@@ -69,6 +69,18 @@ String serverUrl = "https://telegram-petfeeder.pbzgje.easypanel.host";
 #define MAX_PORTION_STEPS 20480      // 5 voltas
 #define MAX_SINGLE_DISPENSE_STEPS (MAX_PORTION_STEPS * 3)
 
+// Velocidade / torque do motor (maior delay = gira mais devagar com mais torque)
+#define DEFAULT_MOTOR_DELAY_US 1200  // Rapido (padrao)
+#define MIN_MOTOR_DELAY_US 900
+#define MAX_MOTOR_DELAY_US 4000
+#define DEFAULT_UNJAM_STEPS 2048     // Meia volta re + meia volta frente
+
+// Faixa segura para calibracao do sensor HC-SR04 (cm)
+#define DEFAULT_SENSOR_DIST_FULL 3
+#define DEFAULT_SENSOR_DIST_EMPTY 30
+#define MIN_SENSOR_DIST_CM 2
+#define MAX_SENSOR_DIST_CM 200
+
 const int stepSequence[8][4] = {
   {1, 0, 0, 0}, {1, 1, 0, 0}, {0, 1, 0, 0}, {0, 1, 1, 0},
   {0, 0, 1, 0}, {0, 0, 1, 1}, {0, 0, 0, 1}, {1, 0, 0, 1}
@@ -93,7 +105,11 @@ bool waitingForSchedules = false;  // Aguardando config de horarios
 bool powerSaveEnabled = false;     // Modo economia DESATIVADO por padrao (fica acordado)
 bool activeMode = false;           // Modo ativo (polling continuo)
 int currentStep = 0;
-int portionSteps = DEFAULT_PORTION_STEPS;  // Passos de 1 porcao (P=1x, M=2x, G=3x), salvo na NVS
+int portionSteps = DEFAULT_PORTION_STEPS;      // Passos de 1 porcao (P=1x, M=2x, G=3x), salvo na NVS
+bool motorReverse = false;                     // Inverte o sentido de giro do motor
+int motorStepDelayUs = DEFAULT_MOTOR_DELAY_US; // Delay entre passos em us (mais alto = mais torque)
+int sensorDistFull = DEFAULT_SENSOR_DIST_FULL;   // Distancia do sensor com reservatorio CHEIO (cm)
+int sensorDistEmpty = DEFAULT_SENSOR_DIST_EMPTY; // Distancia do sensor com reservatorio VAZIO (cm)
 
 // Contadores RTC (sobrevivem ao Deep Sleep)
 RTC_DATA_ATTR int bootCount = 0;
@@ -165,7 +181,11 @@ void registerDevice();
 void checkCommands();
 void sendFeedingLog(int doseSize, const char* petName = nullptr, const char* trigger = "scheduled");
 int clampPortionSteps(int steps);
+int clampMotorDelayUs(int delayUs);
+void normalizeSensorConfig();
+void rotateMotorSteps(int steps, bool reverse, int delayUs);
 void rotateMotorSteps(int steps);
+void unjamMotor(int steps, int delayUs);
 void dispense(int doseSize);
 float readFoodLevel();
 void handleRoot();
@@ -266,12 +286,32 @@ int clampPortionSteps(int steps) {
   return steps;
 }
 
-void rotateMotorSteps(int steps) {
+int clampMotorDelayUs(int delayUs) {
+  if (delayUs < MIN_MOTOR_DELAY_US) return MIN_MOTOR_DELAY_US;
+  if (delayUs > MAX_MOTOR_DELAY_US) return MAX_MOTOR_DELAY_US;
+  return delayUs;
+}
+
+void normalizeSensorConfig() {
+  if (sensorDistFull < MIN_SENSOR_DIST_CM) sensorDistFull = MIN_SENSOR_DIST_CM;
+  if (sensorDistFull > MAX_SENSOR_DIST_CM - 3) sensorDistFull = MAX_SENSOR_DIST_CM - 3;
+  if (sensorDistEmpty > MAX_SENSOR_DIST_CM) sensorDistEmpty = MAX_SENSOR_DIST_CM;
+  if (sensorDistEmpty < sensorDistFull + 3) {
+    sensorDistEmpty = sensorDistFull + 3;
+    if (sensorDistEmpty > MAX_SENSOR_DIST_CM) {
+      sensorDistFull = DEFAULT_SENSOR_DIST_FULL;
+      sensorDistEmpty = DEFAULT_SENSOR_DIST_EMPTY;
+    }
+  }
+}
+
+void rotateMotorSteps(int steps, bool reverse, int delayUs) {
   if (steps < 1) return;
   if (steps > MAX_SINGLE_DISPENSE_STEPS) steps = MAX_SINGLE_DISPENSE_STEPS;
+  int safeDelay = clampMotorDelayUs(delayUs);
 
-  Serial.printf("[MOTOR] Girando %d passos (%.2f voltas)...\n",
-                steps, (float)steps / STEPS_PER_REV);
+  Serial.printf("[MOTOR] Girando %d passos (%.2f voltas, sentido=%s, delay=%dus)...\n",
+                steps, (float)steps / STEPS_PER_REV, reverse ? "REVERSO" : "NORMAL", safeDelay);
   digitalWrite(LED_PIN, HIGH);
 
   for (int i = 0; i < steps; i++) {
@@ -279,8 +319,8 @@ void rotateMotorSteps(int steps) {
             stepSequence[currentStep][1],
             stepSequence[currentStep][2],
             stepSequence[currentStep][3]);
-    currentStep = (currentStep + 1) % 8;
-    delayMicroseconds(1200);
+    currentStep = reverse ? ((currentStep + 7) % 8) : ((currentStep + 1) % 8);
+    delayMicroseconds(safeDelay);
     // Cede CPU periodicamente para manter WiFi/WDT estaveis em giros longos
     if ((i & 0xFF) == 0) {
       yield();
@@ -292,6 +332,22 @@ void rotateMotorSteps(int steps) {
   delay(500);
 }
 
+void rotateMotorSteps(int steps) {
+  rotateMotorSteps(steps, motorReverse, motorStepDelayUs);
+}
+
+void unjamMotor(int steps, int delayUs) {
+  if (steps < 512) steps = 512;
+  if (steps > 4096) steps = 4096;
+  int safeDelay = clampMotorDelayUs(delayUs);
+  Serial.printf("[MOTOR] Destravando (vai-e-vem %d passos cada lado, delay=%dus)...\n", steps, safeDelay);
+  // Gira primeiro no sentido oposto ao normal para aliviar o travamento, depois volta
+  rotateMotorSteps(steps, !motorReverse, safeDelay);
+  delay(300);
+  rotateMotorSteps(steps, motorReverse, safeDelay);
+  Serial.println("[OK] Destravamento concluido!");
+}
+
 void dispense(int doseSize) {
   int multiplier = (doseSize == 1) ? 1 : (doseSize == 3) ? 3 : 2;
   int baseSteps = clampPortionSteps(portionSteps);
@@ -299,7 +355,7 @@ void dispense(int doseSize) {
 
   Serial.printf("[MOTOR] Dispensando dose %d (%dx %d = %d passos)...\n",
                 doseSize, multiplier, baseSteps, steps);
-  rotateMotorSteps(steps);
+  rotateMotorSteps(steps, motorReverse, motorStepDelayUs);
   Serial.println("[OK] Alimentacao concluida!");
 }
 
@@ -314,9 +370,8 @@ void dispense(int doseSize) {
 // - Compensação de temperatura (velocidade do som)
 // - Suavização com média móvel
 
-// Configuração do reservatório (AJUSTE CONFORME SEU CONTAINER!)
-#define SENSOR_DIST_CHEIO 3      // Distância quando CHEIO (cm) - sensor perto da ração
-#define SENSOR_DIST_VAZIO 30     // Distância quando VAZIO (cm) - sensor longe da ração
+// Configuração de amostragem do sensor HC-SR04
+// (sensorDistFull e sensorDistEmpty sao ajustaveis pelo app e salvos na NVS)
 #define SENSOR_NUM_SAMPLES 5     // Número de leituras para mediana
 #define SENSOR_SAMPLE_DELAY 60   // Delay entre leituras (ms)
 
@@ -325,6 +380,7 @@ void dispense(int doseSize) {
 
 // Última leitura válida (sobrevive ao Deep Sleep)
 RTC_DATA_ATTR float lastValidLevel = -1;
+RTC_DATA_ATTR float lastValidDistanceCm = -1;
 
 // Função para ordenar array (bubble sort simples)
 void sortArray(long arr[], int n) {
@@ -436,15 +492,16 @@ float readFoodLevel() {
     return -1;
   }
 
-  // Calcula nível percentual
+  // Calcula nível percentual usando as distancias calibradas (cheio/vazio em cm)
+  normalizeSensorConfig();
   float level;
-  if (distance <= SENSOR_DIST_CHEIO) {
+  if (distance <= sensorDistFull) {
     level = 100;
-  } else if (distance >= SENSOR_DIST_VAZIO) {
+  } else if (distance >= sensorDistEmpty) {
     level = 0;
   } else {
     // Mapeia distância para porcentagem
-    level = 100.0 * (SENSOR_DIST_VAZIO - distance) / (SENSOR_DIST_VAZIO - SENSOR_DIST_CHEIO);
+    level = 100.0 * (sensorDistEmpty - distance) / (sensorDistEmpty - sensorDistFull);
   }
 
   // Limita entre 0 e 100
@@ -452,9 +509,10 @@ float readFoodLevel() {
 
   // Armazena última leitura válida (sem suavização - mediana já remove ruído)
   lastValidLevel = level;
+  lastValidDistanceCm = distance;
 
   Serial.printf("[SENSOR] Nivel: %.0f%% (dist=%.1fcm, cheio=%dcm, vazio=%dcm)\n",
-                level, distance, SENSOR_DIST_CHEIO, SENSOR_DIST_VAZIO);
+                level, distance, sensorDistFull, sensorDistEmpty);
 
   return level;
 }
@@ -471,6 +529,11 @@ void loadConfig() {
   scheduleCount = preferences.getInt("schedCount", 0);
   powerSaveEnabled = preferences.getBool("powerSave", false);  // Carrega config de economia
   portionSteps = clampPortionSteps(preferences.getInt("portionSteps", DEFAULT_PORTION_STEPS));
+  motorReverse = preferences.getBool("motorRev", false);
+  motorStepDelayUs = clampMotorDelayUs(preferences.getInt("motorDelay", DEFAULT_MOTOR_DELAY_US));
+  sensorDistFull = preferences.getInt("sensFull", DEFAULT_SENSOR_DIST_FULL);
+  sensorDistEmpty = preferences.getInt("sensEmpty", DEFAULT_SENSOR_DIST_EMPTY);
+  normalizeSensorConfig();
 
   // Carrega horarios da flash
   for (int i = 0; i < scheduleCount && i < 40; i++) {
@@ -501,6 +564,9 @@ void loadConfig() {
   Serial.printf("  Economia: %s\n", powerSaveEnabled ? "ON (Deep Sleep)" : "OFF (Polling)");
   Serial.printf("  Porcao base: %d passos (%.2f voltas)\n",
                 portionSteps, (float)portionSteps / STEPS_PER_REV);
+  Serial.printf("  Motor: sentido=%s, delay=%dus\n",
+                motorReverse ? "REVERSO" : "NORMAL", motorStepDelayUs);
+  Serial.printf("  Sensor HC-SR04: cheio=%dcm, vazio=%dcm\n", sensorDistFull, sensorDistEmpty);
   Serial.printf("  Pendentes: %d alimentacoes offline\n", pendingFeedCount);
 }
 
@@ -517,9 +583,14 @@ void saveConfig(String ssid, String password, String email) {
 }
 
 void saveSchedulesToFlash() {
+  normalizeSensorConfig();
   preferences.putInt("schedCount", scheduleCount);
   preferences.putBool("powerSave", powerSaveEnabled);  // Salva config de economia
   preferences.putInt("portionSteps", clampPortionSteps(portionSteps));
+  preferences.putBool("motorRev", motorReverse);
+  preferences.putInt("motorDelay", clampMotorDelayUs(motorStepDelayUs));
+  preferences.putInt("sensFull", sensorDistFull);
+  preferences.putInt("sensEmpty", sensorDistEmpty);
   for (int i = 0; i < scheduleCount && i < 40; i++) {
     String key = "s" + String(i);
     preferences.putInt((key + "h").c_str(), schedules[i].hour);
@@ -530,8 +601,9 @@ void saveSchedulesToFlash() {
     preferences.putUShort((key + "i").c_str(), schedules[i].id);       // ID (chave da trava)
     preferences.putString((key + "p").c_str(), schedules[i].petName);  // Salva nome do pet
   }
-  Serial.printf("[CONFIG] %d horarios salvos na flash (powerSave=%s, portionSteps=%d)\n",
-                scheduleCount, powerSaveEnabled ? "ON" : "OFF", portionSteps);
+  Serial.printf("[CONFIG] %d horarios salvos na flash (powerSave=%s, portion=%d, rev=%d, delay=%d, sensor=%d-%dcm)\n",
+                scheduleCount, powerSaveEnabled ? "ON" : "OFF", portionSteps,
+                motorReverse ? 1 : 0, motorStepDelayUs, sensorDistFull, sensorDistEmpty);
 }
 
 void clearConfig() {
@@ -542,6 +614,10 @@ void clearConfig() {
   deviceSecret = "";
   scheduleCount = 0;
   portionSteps = DEFAULT_PORTION_STEPS;
+  motorReverse = false;
+  motorStepDelayUs = DEFAULT_MOTOR_DELAY_US;
+  sensorDistFull = DEFAULT_SENSOR_DIST_FULL;
+  sensorDistEmpty = DEFAULT_SENSOR_DIST_EMPTY;
   deviceRegistered = false;
   pendingFeedCount = 0;
   Serial.println("[CONFIG] Limpo!");
@@ -804,6 +880,13 @@ void sendStatus() {
   doc["mode"] = getCurrentMode();
   doc["power_save_enabled"] = powerSaveEnabled;
   doc["portion_steps"] = portionSteps;
+  doc["motor_reverse"] = motorReverse;
+  doc["motor_step_delay_us"] = motorStepDelayUs;
+  doc["sensor_dist_full"] = sensorDistFull;
+  doc["sensor_dist_empty"] = sensorDistEmpty;
+  if (lastValidDistanceCm > 0) {
+    doc["distance_cm"] = ((int)(lastValidDistanceCm * 10.0f + 0.5f)) / 10.0f;
+  }
 
   String json;
   serializeJson(doc, json);
@@ -915,6 +998,30 @@ bool fetchSchedules() {
         }
       }
 
+      if (doc.containsKey("motor_reverse")) {
+        motorReverse = doc["motor_reverse"].as<bool>();
+        Serial.printf("[CONFIG] motor_reverse recebido: %s\n", motorReverse ? "REVERSO" : "NORMAL");
+      }
+
+      if (doc.containsKey("motor_step_delay_us")) {
+        int receivedDelay = doc["motor_step_delay_us"].as<int>();
+        if (receivedDelay >= MIN_MOTOR_DELAY_US && receivedDelay <= MAX_MOTOR_DELAY_US) {
+          motorStepDelayUs = receivedDelay;
+          Serial.printf("[CONFIG] motor_step_delay_us recebido: %dus\n", motorStepDelayUs);
+        }
+      }
+
+      if (doc.containsKey("sensor_dist_full") && doc.containsKey("sensor_dist_empty")) {
+        int rFull = doc["sensor_dist_full"].as<int>();
+        int rEmpty = doc["sensor_dist_empty"].as<int>();
+        if (rFull >= MIN_SENSOR_DIST_CM && rEmpty <= MAX_SENSOR_DIST_CM && rEmpty >= rFull + 3) {
+          sensorDistFull = rFull;
+          sensorDistEmpty = rEmpty;
+          Serial.printf("[CONFIG] Sensor HC-SR04 recebido: cheio=%dcm, vazio=%dcm\n",
+                        sensorDistFull, sensorDistEmpty);
+        }
+      }
+
       for (JsonObject item : data) {
         if (scheduleCount >= 40) break;
 
@@ -993,7 +1100,7 @@ void checkCommands() {
   if (httpCode == 200) {
     String payload = http.getString();
     Serial.printf("[COMMANDS] Resposta: %s\n", payload.c_str());
-    StaticJsonDocument<256> doc;
+    StaticJsonDocument<384> doc;
 
     if (!deserializeJson(doc, payload) && doc.containsKey("command")) {
       String cmd = doc["command"].as<String>();
@@ -1001,11 +1108,16 @@ void checkCommands() {
       if (cmd == "feed") {
         String size = doc["size"] | "medium";
         int doseSize = size == "small" ? 1 : size == "large" ? 3 : 2;
+        bool rev = doc.containsKey("reverse") ? doc["reverse"].as<bool>() : motorReverse;
+        int delayUs = doc.containsKey("step_delay_us")
+          ? clampMotorDelayUs(doc["step_delay_us"].as<int>())
+          : motorStepDelayUs;
         if (doc.containsKey("steps")) {
           int customSteps = doc["steps"].as<int>();
           if (customSteps >= MIN_PORTION_STEPS && customSteps <= MAX_SINGLE_DISPENSE_STEPS) {
-            Serial.printf("[COMANDO] Alimentar remoto: %s (%d passos)\n", size.c_str(), customSteps);
-            rotateMotorSteps(customSteps);
+            Serial.printf("[COMANDO] Alimentar remoto: %s (%d passos, rev=%d, delay=%dus)\n",
+                          size.c_str(), customSteps, rev ? 1 : 0, delayUs);
+            rotateMotorSteps(customSteps, rev, delayUs);
           } else {
             Serial.printf("[COMANDO] Alimentar remoto: %s (steps fora da faixa, usando porcao salva)\n", size.c_str());
             dispense(doseSize);
@@ -1019,10 +1131,22 @@ void checkCommands() {
         sendStatus();
       } else if (cmd == "test_motor") {
         int testSteps = clampPortionSteps(doc["steps"] | portionSteps);
-        Serial.printf("[COMANDO] Teste de 1 porcao: %d passos (%.2f voltas)\n",
-                      testSteps, (float)testSteps / STEPS_PER_REV);
-        rotateMotorSteps(testSteps);
+        bool rev = doc.containsKey("reverse") ? doc["reverse"].as<bool>() : motorReverse;
+        int delayUs = doc.containsKey("step_delay_us")
+          ? clampMotorDelayUs(doc["step_delay_us"].as<int>())
+          : motorStepDelayUs;
+        Serial.printf("[COMANDO] Teste de 1 porcao: %d passos (%.2f voltas, rev=%d, delay=%dus)\n",
+                      testSteps, (float)testSteps / STEPS_PER_REV, rev ? 1 : 0, delayUs);
+        rotateMotorSteps(testSteps, rev, delayUs);
         // Teste de calibracao NAO entra no historico de alimentacao
+        sendStatus();
+      } else if (cmd == "unjam") {
+        int unjamSteps = doc["steps"] | DEFAULT_UNJAM_STEPS;
+        int delayUs = doc.containsKey("step_delay_us")
+          ? clampMotorDelayUs(doc["step_delay_us"].as<int>())
+          : motorStepDelayUs;
+        Serial.printf("[COMANDO] Destravar motor (%d passos, delay=%dus)\n", unjamSteps, delayUs);
+        unjamMotor(unjamSteps, delayUs);
         sendStatus();
       } else if (cmd == "sync") {
         Serial.println("[COMANDO] Sync");
@@ -1507,12 +1631,19 @@ void handleFeed() {
 }
 
 void handleLocalStatus() {
-  StaticJsonDocument<256> doc;
+  StaticJsonDocument<384> doc;
   doc["device_id"] = deviceId;
   doc["food_level"] = (int)readFoodLevel();
   doc["schedules"] = scheduleCount;
   doc["waiting_config"] = waitingForSchedules;
   doc["portion_steps"] = portionSteps;
+  doc["motor_reverse"] = motorReverse;
+  doc["motor_step_delay_us"] = motorStepDelayUs;
+  doc["sensor_dist_full"] = sensorDistFull;
+  doc["sensor_dist_empty"] = sensorDistEmpty;
+  if (lastValidDistanceCm > 0) {
+    doc["distance_cm"] = ((int)(lastValidDistanceCm * 10.0f + 0.5f)) / 10.0f;
+  }
 
   String json;
   serializeJson(doc, json);
@@ -1775,8 +1906,8 @@ void testSensor() {
   Serial.println("========================================");
   Serial.printf("  TRIG_PIN: GPIO %d\n", TRIG_PIN);
   Serial.printf("  ECHO_PIN: GPIO %d\n", ECHO_PIN);
-  Serial.printf("  Dist CHEIO: %d cm\n", SENSOR_DIST_CHEIO);
-  Serial.printf("  Dist VAZIO: %d cm\n", SENSOR_DIST_VAZIO);
+  Serial.printf("  Dist CHEIO: %d cm\n", sensorDistFull);
+  Serial.printf("  Dist VAZIO: %d cm\n", sensorDistEmpty);
   Serial.println("========================================");
   Serial.println("  Testando sensor (5 amostras)...\n");
 
@@ -1791,7 +1922,7 @@ void testSensor() {
   } else if (level == 0) {
     Serial.println("  RESULTADO: 0% - Reservatorio VAZIO");
     Serial.println("  (ou sensor muito longe da racao)");
-    Serial.printf("  Ajuste SENSOR_DIST_VAZIO se > %d cm\n", SENSOR_DIST_VAZIO);
+    Serial.printf("  Ajuste a distancia de vazio no app se > %d cm\n", sensorDistEmpty);
   } else if (level == 100) {
     Serial.println("  RESULTADO: 100% - Reservatorio CHEIO");
   } else {

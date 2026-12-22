@@ -9,6 +9,7 @@ let state = {
     pets: [],
     schedules: [],
     history: [],
+    todayHistory: [],
     currentDevice: null,
     deviceStatus: {}, // { deviceId: { food_level, distance_cm, lastSeen } }
 };
@@ -135,7 +136,10 @@ async function loadAllData() {
         loadPets(),
         loadSchedules(),
         loadHistory(),
+        loadTodayHistory(),
     ]);
+    // Re-renderiza cards do dashboard com histórico de hoje + próximos horários já carregados
+    renderPetCards();
     // Mostra email do usuário após carregar dados
     loadUserEmail();
 }
@@ -146,14 +150,14 @@ async function loadDevices() {
         if (result.success) {
             state.devices = result.data;
 
-            // Inicializar deviceStatus com dados do banco (food_level, last_seen)
-            // Isso evita mostrar "Aguardando..." quando já temos dados salvos
+            // Inicializar deviceStatus com dados do banco (food_level, distance_cm, last_seen)
             state.devices.forEach(device => {
+                const prev = state.deviceStatus[device.device_id] || {};
                 if (device.food_level !== null && device.food_level !== undefined) {
                     state.deviceStatus[device.device_id] = {
                         food_level: device.food_level,
-                        distance_cm: null,
-                        lastSeen: device.last_seen || null
+                        distance_cm: device.distance_cm ?? prev.distance_cm ?? null,
+                        lastSeen: device.last_seen || prev.lastSeen || null
                     };
                 }
             });
@@ -161,6 +165,7 @@ async function loadDevices() {
             renderDevicesList();
             updateDeviceSelects();
             renderFoodLevels();
+            checkLowFoodAlert();
         }
     } catch (error) {
         console.error('Error loading devices:', error);
@@ -189,10 +194,24 @@ async function loadSchedules() {
         if (result.success) {
             state.schedules = result.data;
             renderSchedulesList();
+            renderPetCards();
         }
     } catch (error) {
         console.error('Error loading schedules:', error);
         showToast('Erro ao carregar horários', 'error');
+    }
+}
+
+// Histórico recente sem filtros para o resumo diário nos cards do Dashboard
+async function loadTodayHistory() {
+    try {
+        const result = await api.getHistory({ days: 2, limit: 200 });
+        if (result.success) {
+            state.todayHistory = result.data || [];
+            renderPetCards();
+        }
+    } catch (error) {
+        console.error('[TODAY_HISTORY] Erro ao carregar:', error);
     }
 }
 
@@ -263,6 +282,7 @@ function connectWebSocket() {
         const d = data.data || data;
         showToast(`Alimentação: ${d.pet_name} - ${d.amount}g`, 'success');
         loadHistory();
+        loadTodayHistory();
     });
 
     // Alimentação executada pelo próprio ESP32 (manual/agendada)
@@ -270,6 +290,7 @@ function connectWebSocket() {
         const d = data.data || data;
         showToast(`Alimentação concluída: ${d.pet_name} - ${d.amount}g`, 'success');
         loadHistory();
+        loadTodayHistory();
     });
 
     ws.on('alert', (data) => {
@@ -300,22 +321,41 @@ function connectWebSocket() {
 }
 
 function updateDeviceStatus(deviceId, status) {
+    const isOnline = status.online !== false;
     const device = state.devices.find(d => d.device_id === deviceId);
     if (device) {
-        device.online = status.online !== false;
-        device.last_seen = status.timestamp || new Date().toISOString();
+        device.online = isOnline;
+        device.is_online = isOnline;
+        device.status = isOnline ? 'online' : 'offline';
+        device.last_seen = status.last_seen || status.timestamp || new Date().toISOString();
+        device.last_seen_ago = 'agora';
+        if (status.food_level !== undefined && status.food_level !== null) {
+            device.food_level = status.food_level;
+        }
+        if (status.distance_cm !== undefined && status.distance_cm !== null) {
+            device.distance_cm = status.distance_cm;
+        }
         renderDevicesList();
     }
 
     // Update food level status
     if (status.food_level !== undefined) {
+        const prev = state.deviceStatus[deviceId] || {};
         state.deviceStatus[deviceId] = {
             food_level: status.food_level,
-            distance_cm: status.distance_cm,
+            distance_cm: status.distance_cm ?? prev.distance_cm ?? null,
             lastSeen: new Date().toISOString()
         };
         renderFoodLevels();
         checkLowFoodAlert();
+
+        // Se o modal de calibração do sensor estiver aberto para este dispositivo, atualiza ao vivo
+        const sensorModal = document.getElementById('sensorModal');
+        const openSensorDevId = parseInt(document.getElementById('sensorDeviceId')?.value);
+        if (sensorModal?.classList.contains('active') && device && device.id === openSensorDevId) {
+            refreshSensorLiveReading(device);
+            updateSensorPreview();
+        }
     }
 }
 
@@ -341,22 +381,30 @@ function renderFoodLevels() {
 
     container.innerHTML = state.devices.map(device => {
         const status = state.deviceStatus[device.device_id] || {};
+        const isOnline = device.status === 'online' || device.is_online || device.online;
         // Nível vem do dispositivo: coagido para 0-100 antes de entrar no
         // atributo style (era interpolado cru em width: ${level}%).
         const level = safeNumber(status.food_level, 0, 100);
+        const distCm = safeNumber(status.distance_cm ?? device.distance_cm, 0, 400);
         const levelClass = level === null ? '' : level > 50 ? 'level-high' : level > 20 ? 'level-medium' : 'level-low';
         const levelText = level !== null ? `${level}%` : 'Aguardando...';
+        const distText = distCm !== null ? ` (${distCm.toLocaleString('pt-BR', { maximumFractionDigits: 1 })} cm)` : '';
         const lastSeen = status.lastSeen ? formatTimeAgo(status.lastSeen) : 'Nunca';
 
         return `
             <div class="food-level-item">
                 <div class="food-level-header">
                     <div class="device-name">
-                        <i class="fas fa-microchip" style="color: ${device.status === 'online' ? '#28a745' : '#dc3545'}"></i>
+                        <i class="fas fa-microchip" style="color: ${isOnline ? '#28a745' : '#dc3545'}"></i>
                         ${esc(device.name || device.device_id)}
                     </div>
-                    <div class="level-value" style="color: ${level === null ? '#999' : level > 50 ? '#28a745' : level > 20 ? '#fd7e14' : '#dc3545'}">
-                        ${levelText}
+                    <div class="food-level-actions">
+                        <div class="level-value" style="color: ${level === null ? '#999' : level > 50 ? '#28a745' : level > 20 ? '#fd7e14' : '#dc3545'}">
+                            ${levelText}${esc(distText)}
+                        </div>
+                        <button type="button" class="btn btn-sm btn-secondary" data-action="calibrate-sensor" data-id="${device.id}" title="Calibrar sensor de nível (cm cheio/vazio)">
+                            <i class="fas fa-ruler-vertical"></i>
+                        </button>
                     </div>
                 </div>
                 <div class="food-level-bar">
@@ -366,7 +414,7 @@ function renderFoodLevels() {
                 </div>
                 <div class="food-level-info">
                     <span><i class="fas fa-clock"></i> Atualizado: ${lastSeen}</span>
-                    <span><i class="fas fa-wifi"></i> ${device.status === 'online' ? 'Online' : 'Offline'}</span>
+                    <span><i class="fas fa-wifi"></i> ${isOnline ? 'Online' : 'Offline'}</span>
                 </div>
             </div>
         `;
@@ -430,8 +478,90 @@ function formatTimeAgo(dateString) {
     return date.toLocaleDateString('pt-BR');
 }
 
+function parseSafeDate(ts) {
+    if (!ts) return null;
+    let date = new Date(ts);
+    if (isNaN(date.getTime()) && typeof ts === 'string') {
+        date = new Date(ts.replace(' ', 'T'));
+    }
+    if (isNaN(date.getTime()) && typeof ts === 'string') {
+        const parts = ts.match(/(\d{4})-(\d{2})-(\d{2})[T\s](\d{2}):(\d{2}):(\d{2})/);
+        if (parts) {
+            date = new Date(parts[1], parts[2] - 1, parts[3], parts[4], parts[5], parts[6]);
+        }
+    }
+    return isNaN(date.getTime()) ? null : date;
+}
+
+function getPetTodayStats(petId) {
+    const now = new Date();
+    const source = (state.todayHistory && state.todayHistory.length > 0) ? state.todayHistory : (state.history || []);
+    let gramsToday = 0;
+    let feedCountToday = 0;
+
+    source.forEach(item => {
+        if (Number(item.pet_id) !== Number(petId)) return;
+        const d = parseSafeDate(item.timestamp);
+        if (!d) return;
+        if (
+            d.getFullYear() === now.getFullYear() &&
+            d.getMonth() === now.getMonth() &&
+            d.getDate() === now.getDate()
+        ) {
+            gramsToday += Number(item.amount) || 0;
+            feedCountToday++;
+        }
+    });
+
+    return { gramsToday: Math.round(gramsToday), feedCountToday };
+}
+
+function getNextScheduleForPet(petId) {
+    const petSchedules = (state.schedules || []).filter(s => Number(s.pet_id) === Number(petId) && s.active);
+    if (petSchedules.length === 0) return null;
+
+    const dayProps = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+    const dayLabels = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+    const now = new Date();
+    const currentDay = now.getDay();
+    const currentMins = now.getHours() * 60 + now.getMinutes();
+
+    let best = null;
+
+    for (let offset = 0; offset < 7; offset++) {
+        const checkDay = (currentDay + offset) % 7;
+        const prop = dayProps[checkDay];
+
+        for (const s of petSchedules) {
+            if (!s[prop]) continue;
+            const schedMins = Number(s.hour) * 60 + Number(s.minute);
+            if (offset === 0 && schedMins <= currentMins) continue;
+
+            const deltaMins = offset === 0
+                ? (schedMins - currentMins)
+                : ((24 * 60 - currentMins) + (offset - 1) * 24 * 60 + schedMins);
+
+            if (!best || deltaMins < best.deltaMins) {
+                const timeStr = `${String(s.hour).padStart(2, '0')}:${String(s.minute).padStart(2, '0')}`;
+                const dayStr = offset === 0 ? 'Hoje' : offset === 1 ? 'Amanhã' : dayLabels[checkDay];
+                const device = state.devices.find(d => d.id === s.device_id);
+                const doseSize = getDoseSizeFromAmount(s.amount, device);
+                const doseName = DOSE_CONFIG[doseSize]?.name || 'Média';
+                best = {
+                    deltaMins,
+                    label: `${dayStr} às ${timeStr} (${doseName}, ${s.amount}g)`,
+                };
+            }
+        }
+        if (best && offset === 0) break;
+    }
+
+    return best;
+}
+
 function renderPetCards() {
     const container = document.getElementById('petCards');
+    if (!container) return;
 
     if (!state.pets || state.pets.length === 0) {
         container.innerHTML = `
@@ -446,36 +576,43 @@ function renderPetCards() {
         return;
     }
 
-    container.innerHTML = state.pets.map(pet => `
+    container.innerHTML = state.pets.map(pet => {
+        const goal = Math.max(1, Number(pet.daily_amount) || 100);
+        const { gramsToday, feedCountToday } = getPetTodayStats(pet.id);
+        const pct = Math.round((gramsToday / goal) * 100);
+        const clampedPct = Math.min(100, pct);
+        const overGoal = gramsToday > goal;
+        const nextMeal = getNextScheduleForPet(pet.id);
+        const countLabel = feedCountToday === 1 ? '1 refeição' : `${feedCountToday} refeições`;
+
+        return `
         <div class="pet-card">
             <div class="pet-card-header">
                 <div class="pet-avatar">${getPetEmoji(pet.type)}</div>
                 <div>
                     <h3>${esc(pet.name)}</h3>
-                    <p class="pet-type">${esc(getPetTypeLabel(pet.type))}</p>
+                    <p class="pet-type">${esc(getPetTypeLabel(pet.type))} • ${esc(pet.device_name || 'N/A')}</p>
                 </div>
             </div>
-            <div class="pet-card-body">
-                <div class="pet-stat">
-                    <span class="pet-stat-label">Dispositivo:</span>
-                    <span class="pet-stat-value">${esc(pet.device_name || 'N/A')}</span>
+            <div class="pet-daily-progress">
+                <div class="pet-daily-header">
+                    <span>Hoje: <strong>${gramsToday}g</strong> / ${goal}g (${pct}%)</span>
+                    <span>${countLabel}</span>
                 </div>
-                <div class="pet-stat">
-                    <span class="pet-stat-label">Compartimento:</span>
-                    <span class="pet-stat-value">${esc(pet.compartment)}</span>
-                </div>
-                <div class="pet-stat">
-                    <span class="pet-stat-label">Diário:</span>
-                    <span class="pet-stat-value">${pet.daily_amount || 0}g</span>
-                </div>
+                <progress class="pet-progress-bar ${overGoal ? 'over-goal' : ''}" max="100" value="${clampedPct}" aria-label="Consumo diário de ${esc(pet.name)}">${pct}%</progress>
+            </div>
+            <div class="pet-next-meal">
+                <i class="fas fa-clock"></i>
+                <span>${nextMeal ? `Próxima: <strong>${esc(nextMeal.label)}</strong>` : 'Sem horários ativos'}</span>
             </div>
             <div class="pet-card-footer">
-                <button class="btn btn-sm btn-primary" onclick="feedPet(${pet.id}, ${pet.device_id})">
+                <button class="btn btn-sm btn-primary" onclick="showFeedNowModal(${pet.id})">
                     <i class="fas fa-utensils"></i> Alimentar
                 </button>
             </div>
         </div>
-    `).join('');
+    `;
+    }).join('');
 }
 
 function renderPetsList() {
@@ -537,6 +674,8 @@ function renderSchedulesList() {
         return timeA - timeB;
     });
 
+    const anyActive = sortedSchedules.some(s => s.active);
+
     // Barra de ações em massa
     const massActionsBar = `
         <div class="card" style="background: #f8f9fa; margin-bottom: 15px;">
@@ -545,9 +684,14 @@ function renderSchedulesList() {
                     <input type="checkbox" id="selectAllSchedules" onchange="toggleSelectAllSchedules(this.checked)">
                     <span>Selecionar todos (${sortedSchedules.length})</span>
                 </label>
-                <button class="btn btn-sm btn-danger" onclick="deleteSelectedSchedules()" id="deleteSelectedBtn" disabled>
-                    <i class="fas fa-trash"></i> Apagar selecionados (<span id="selectedCount">0</span>)
-                </button>
+                <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                    <button class="btn btn-sm btn-secondary" onclick="toggleAllSchedulesActive(${!anyActive})" title="${anyActive ? 'Pausar todos os horários (ex.: viagem)' : 'Reativar todos os horários'}">
+                        <i class="fas fa-${anyActive ? 'pause' : 'play'}"></i> ${anyActive ? 'Pausar todos' : 'Ativar todos'}
+                    </button>
+                    <button class="btn btn-sm btn-danger" onclick="deleteSelectedSchedules()" id="deleteSelectedBtn" disabled>
+                        <i class="fas fa-trash"></i> Apagar selecionados (<span id="selectedCount">0</span>)
+                    </button>
+                </div>
             </div>
         </div>
     `;
@@ -562,8 +706,9 @@ function renderSchedulesList() {
         if (schedule.saturday) weekdays.push('Sáb');
         if (schedule.sunday) weekdays.push('Dom');
 
-        // Determinar tamanho da dose
-        const doseSize = getDoseSizeFromAmount(schedule.amount);
+        // Determinar tamanho da dose usando o peso calibrado do dispositivo
+        const schedDevice = state.devices.find(d => d.id === schedule.device_id);
+        const doseSize = getDoseSizeFromAmount(schedule.amount, schedDevice);
         const doseLabel = doseSize === 'small' ? 'Pequena' : doseSize === 'large' ? 'Grande' : 'Média';
         const doseIcon = doseSize === 'small' ? '🥄' : doseSize === 'large' ? '🍽️' : '🥣';
 
@@ -739,12 +884,21 @@ function renderDevicesList() {
         const statusIcon = isOnline ? 'fa-circle' : 'fa-exclamation-circle';
         const powerSaveEnabled = device.power_save === 1 || device.power_save === true;
         const portionTurnsText = formatTurnsPtBR(getDevicePortionTurns(device));
+        const portionGrams = getDevicePortionGrams(device);
+        const motorReverse = device.motor_reverse === true || device.motor_reverse === 1;
+        const motorDelayUs = getDeviceMotorDelayUs(device);
+        const sensorFull = device.sensor_dist_full ?? 3;
+        const sensorEmpty = device.sensor_dist_empty ?? 30;
+        const motorTags = [];
+        if (motorReverse) motorTags.push('<span class="device-tag">Reverso</span>');
+        if (motorDelayUs >= 2200) motorTags.push('<span class="device-tag">Mais torque</span>');
+        else if (motorDelayUs >= 1500) motorTags.push('<span class="device-tag">Equilibrado</span>');
 
         return `
         <div class="card device-card ${!isOnline ? 'device-offline' : ''}">
             <div class="device-card-layout">
                 <div>
-                    <h3 style="margin: 0; display: flex; align-items: center; gap: 10px;">
+                    <h3 style="margin: 0; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
                         ${esc(device.name)}
                         <span class="device-status device-status-${statusClass}">
                             <i class="fas ${statusIcon}"></i> ${statusText}
@@ -753,7 +907,8 @@ function renderDevicesList() {
                     <p style="margin: 5px 0; color: #666;">
                         ID: ${esc(device.device_id)}
                         ${device.food_level !== undefined ? ` • Ração: ${esc(safeNumber(device.food_level, 0, 100) ?? '?')}%` : ''}
-                        • 1 porção: <strong>${esc(portionTurnsText)}</strong>
+                        • 1 porção: <strong>${esc(portionTurnsText)}</strong> (~${portionGrams}g)${motorTags.join('')}
+                        • Sensor: ${esc(sensorFull)}–${esc(sensorEmpty)} cm
                     </p>
                     <p style="margin: 5px 0; color: ${isOnline ? '#666' : '#dc3545'}; font-size: 12px;">
                         ${device.last_seen_ago ? `Visto ${esc(device.last_seen_ago)}` : (device.last_seen ? `Visto: ${esc(new Date(device.last_seen).toLocaleString('pt-BR'))}` : 'Nunca conectado')}
@@ -767,8 +922,11 @@ function renderDevicesList() {
                         <span class="toggle-slider"></span>
                         <span class="toggle-label"><i class="fas fa-leaf"></i> Economia</span>
                     </label>
-                    <button class="btn btn-sm btn-outline" data-action="adjust-portion" data-id="${device.id}" title="Ajustar quantas voltas o motor gira em 1 porção">
-                        <i class="fas fa-sliders-h"></i> Porção
+                    <button class="btn btn-sm btn-outline" data-action="adjust-portion" data-id="${device.id}" title="Ajustar porção, torque, sentido e destravar motor">
+                        <i class="fas fa-sliders-h"></i> Motor &amp; Porção
+                    </button>
+                    <button class="btn btn-sm btn-outline" data-action="calibrate-sensor" data-id="${device.id}" title="Calibrar sensor de nível HC-SR04 (cm cheio e vazio)">
+                        <i class="fas fa-ruler-vertical"></i> Sensor
                     </button>
                     <button class="btn btn-sm btn-primary" data-action="edit-device" data-id="${device.id}">
                         <i class="fas fa-edit"></i> Editar
@@ -814,12 +972,15 @@ async function feedPet(petId, deviceId) {
 // Calibração do motor 28BYJ-48 em half-step: 4096 passos = 1 volta completa (360°)
 const MOTOR_STEPS_PER_REV = 4096;
 const DEFAULT_PORTION_STEPS = 6144; // 1,5 voltas (padrão do firmware)
+const DEFAULT_PORTION_GRAMS = 50;
+const MIN_PORTION_GRAMS = 5;
+const MAX_PORTION_GRAMS = 500;
 const MIN_PORTION_TURNS = 0.25;
 const MAX_PORTION_TURNS = 5.0;
 const PORTION_TURNS_STEP = 0.25;
-const MOTOR_STEP_DELAY_MS = 1.2;    // delayMicroseconds(1200) no firmware
+const DEFAULT_MOTOR_DELAY_US = 1200; // delayMicroseconds(1200) no firmware
 
-// Mapeamento de tamanho de dose para gramas e multiplicador da porção base
+// Mapeamento de tamanho de dose para multiplicador da porção base
 const DOSE_CONFIG = {
     small: { grams: 50, multiplier: 1, name: 'Pequena' },
     medium: { grams: 100, multiplier: 2, name: 'Média' },
@@ -834,6 +995,18 @@ function getDevicePortionSteps(device) {
     return Math.min(MOTOR_STEPS_PER_REV * MAX_PORTION_TURNS, Math.round(raw));
 }
 
+function getDevicePortionGrams(device) {
+    const raw = Number(device?.portion_grams);
+    if (!Number.isFinite(raw) || raw < MIN_PORTION_GRAMS) return DEFAULT_PORTION_GRAMS;
+    return Math.min(MAX_PORTION_GRAMS, Math.round(raw));
+}
+
+function getDeviceMotorDelayUs(device) {
+    const raw = Number(device?.motor_step_delay_us);
+    if (!Number.isFinite(raw) || raw < 900) return DEFAULT_MOTOR_DELAY_US;
+    return Math.min(4000, Math.round(raw));
+}
+
 function getDevicePortionTurns(device) {
     return Number((getDevicePortionSteps(device) / MOTOR_STEPS_PER_REV).toFixed(2));
 }
@@ -845,8 +1018,9 @@ function formatTurnsPtBR(turns) {
     return `${numStr} ${unit}`;
 }
 
-function formatMotorSeconds(steps) {
-    const secs = Math.max(1, Math.round((steps * MOTOR_STEP_DELAY_MS) / 1000));
+function formatMotorSeconds(steps, delayUs = DEFAULT_MOTOR_DELAY_US) {
+    const safeDelayUs = Number.isFinite(Number(delayUs)) && Number(delayUs) >= 900 ? Number(delayUs) : DEFAULT_MOTOR_DELAY_US;
+    const secs = Math.max(1, Math.round((steps * safeDelayUs) / 1000000));
     return `~${secs}s`;
 }
 
@@ -854,21 +1028,43 @@ function updateModalDosePreviews(modalId, device) {
     const modal = document.getElementById(modalId);
     if (!modal) return;
     const baseTurns = getDevicePortionTurns(device);
-    const map = {
-        small: formatTurnsPtBR(baseTurns * 1),
-        medium: formatTurnsPtBR(baseTurns * 2),
-        large: formatTurnsPtBR(baseTurns * 3),
-    };
-    Object.entries(map).forEach(([key, text]) => {
-        const el = modal.querySelector(`[data-dose-preview="${key}"]`);
-        if (el) el.textContent = text;
+    const baseGrams = getDevicePortionGrams(device);
+    const tiers = [
+        ['small', 1, '1 porção'],
+        ['medium', 2, '2 porções'],
+        ['large', 3, '3 porções'],
+    ];
+    tiers.forEach(([key, mult, label]) => {
+        const turnsEl = modal.querySelector(`[data-dose-preview="${key}"]`);
+        if (turnsEl) turnsEl.textContent = formatTurnsPtBR(baseTurns * mult);
+        const gramsEl = modal.querySelector(`[data-dose-grams="${key}"]`);
+        if (gramsEl) gramsEl.textContent = `${label} (~${baseGrams * mult}g)`;
     });
+
+    if (modalId === 'addScheduleModal') {
+        modal.querySelectorAll('.schedule-dose-select').forEach(select => {
+            const current = select.value;
+            select.innerHTML = buildScheduleDoseOptionsHtml(baseGrams);
+            select.value = current;
+        });
+    }
 }
 
-// Converter gramas para tamanho de dose
-function getDoseSizeFromAmount(amount) {
-    if (amount <= 50) return 'small';
-    if (amount <= 100) return 'medium';
+function buildScheduleDoseOptionsHtml(baseGrams = DEFAULT_PORTION_GRAMS) {
+    return `
+        <option value="">Usar global</option>
+        <option value="small">🥄 Pequena (${baseGrams}g)</option>
+        <option value="medium">🥣 Média (${baseGrams * 2}g)</option>
+        <option value="large">🍽️ Grande (${baseGrams * 3}g)</option>
+    `;
+}
+
+// Converter gramas para tamanho de dose usando o peso calibrado do dispositivo
+function getDoseSizeFromAmount(amount, device = null) {
+    const g = getDevicePortionGrams(device);
+    const a = Number(amount);
+    if (!Number.isFinite(a) || a <= g * 1.5) return 'small';
+    if (a <= g * 2.5) return 'medium';
     return 'large';
 }
 
@@ -929,15 +1125,20 @@ async function feedNow() {
         return;
     }
 
-    const dose = DOSE_CONFIG[doseSize];
+    const dose = DOSE_CONFIG[doseSize] || DOSE_CONFIG.medium;
+    const device = state.devices.find(d => d.id === pet.device_id);
+    const amountGrams = getDevicePortionGrams(device) * dose.multiplier;
     const deviceId = pet.device_id;
 
     try {
-        const result = await api.feedNow(deviceId, petId, dose.grams);
+        const result = await api.feedNow(deviceId, petId, amountGrams);
         if (result.success) {
-            showToast(`${pet.name}: Dose ${dose.name} (${dose.grams}g) enviada!`, 'success');
+            showToast(`${pet.name}: Dose ${dose.name} (~${amountGrams}g) enviada!`, 'success');
             closeAllModals();
-            setTimeout(loadHistory, 2000);
+            setTimeout(() => {
+                loadHistory();
+                loadTodayHistory();
+            }, 1500);
         } else {
             showToast(result.message || 'Erro ao enviar comando', 'error');
         }
@@ -1053,17 +1254,21 @@ async function saveEditPet() {
 }
 
 // Funções para gerenciar múltiplos inputs de horário
+function getSelectedScheduleDevice() {
+    const petId = parseInt(document.getElementById('schedulePetSelect')?.value);
+    const pet = state.pets.find(p => p.id === petId);
+    return pet ? state.devices.find(d => d.id === pet.device_id) : null;
+}
+
 function addTimeInput() {
     const container = document.getElementById('scheduleTimesList');
+    const baseGrams = getDevicePortionGrams(getSelectedScheduleDevice());
     const row = document.createElement('div');
     row.className = 'time-input-row';
     row.innerHTML = `
         <input type="time" class="schedule-time-input" required>
         <select class="schedule-dose-select">
-            <option value="">Usar global</option>
-            <option value="small">🥄 Pequena (50g)</option>
-            <option value="medium">🥣 Média (100g)</option>
-            <option value="large">🍽️ Grande (150g)</option>
+            ${buildScheduleDoseOptionsHtml(baseGrams)}
         </select>
         <button type="button" class="btn btn-sm btn-danger remove-time-btn" onclick="removeTimeInput(this)">
             <i class="fas fa-times"></i>
@@ -1091,9 +1296,13 @@ function updateRemoveButtons() {
 
 function resetTimeInputs() {
     const container = document.getElementById('scheduleTimesList');
+    const baseGrams = getDevicePortionGrams(getSelectedScheduleDevice());
     container.innerHTML = `
         <div class="time-input-row">
             <input type="time" class="schedule-time-input" required>
+            <select class="schedule-dose-select">
+                ${buildScheduleDoseOptionsHtml(baseGrams)}
+            </select>
             <button type="button" class="btn btn-sm btn-danger remove-time-btn" onclick="removeTimeInput(this)" style="display:none;">
                 <i class="fas fa-times"></i>
             </button>
@@ -1112,6 +1321,15 @@ async function addSchedule() {
         return;
     }
 
+    const pet = state.pets.find(p => p.id === petId);
+    if (!pet) {
+        showToast('Pet não encontrado', 'error');
+        return;
+    }
+
+    const schedDevice = state.devices.find(d => d.id === pet.device_id);
+    const baseGrams = getDevicePortionGrams(schedDevice);
+
     // Coleta todos os horários válidos com suas doses individuais
     const scheduleItems = [];
     timeRows.forEach(row => {
@@ -1121,23 +1339,18 @@ async function addSchedule() {
         if (timeInput && timeInput.value) {
             const individualDose = doseSelect?.value || '';
             const effectiveDoseSize = individualDose || globalDoseSize;
+            const mult = DOSE_CONFIG[effectiveDoseSize]?.multiplier || 2;
 
             scheduleItems.push({
                 time: timeInput.value,
                 doseSize: effectiveDoseSize,
-                grams: DOSE_CONFIG[effectiveDoseSize].grams
+                grams: baseGrams * mult
             });
         }
     });
 
     if (scheduleItems.length === 0) {
         showToast('Defina pelo menos um horário', 'error');
-        return;
-    }
-
-    const pet = state.pets.find(p => p.id === petId);
-    if (!pet) {
-        showToast('Pet não encontrado', 'error');
         return;
     }
 
@@ -1202,6 +1415,24 @@ async function addSchedule() {
     }
 }
 
+async function toggleAllSchedulesActive(targetActive) {
+    const actionLabel = targetActive ? 'reativar' : 'pausar';
+    if (!confirm(`Deseja ${actionLabel} todos os horários programados?`)) return;
+
+    try {
+        const result = await api.bulkToggleSchedules(targetActive);
+        if (result.success) {
+            showToast(result.message || (targetActive ? 'Todos os horários ativados' : 'Todos os horários pausados'), 'success');
+            await loadSchedules();
+        } else {
+            showToast(result.message || 'Erro ao atualizar horários', 'error');
+        }
+    } catch (error) {
+        console.error('Bulk toggle schedules error:', error);
+        showToast(error.message || 'Erro ao atualizar horários', 'error');
+    }
+}
+
 async function toggleSchedule(scheduleId, active) {
     try {
         const result = await api.updateSchedule(scheduleId, { active });
@@ -1247,10 +1478,10 @@ function editSchedule(scheduleId) {
     document.getElementById('editScheduleTime').value =
         `${String(schedule.hour).padStart(2, '0')}:${String(schedule.minute).padStart(2, '0')}`;
 
-    // Seleciona a dose e mostra voltas do dispositivo do pet
+    // Seleciona a dose e mostra voltas/gramas reais do dispositivo do pet
     const scheduleDevice = state.devices.find(d => d.id === schedule.device_id);
     updateModalDosePreviews('editScheduleModal', scheduleDevice);
-    const doseSize = getDoseSizeFromAmount(schedule.amount);
+    const doseSize = getDoseSizeFromAmount(schedule.amount, scheduleDevice);
     document.querySelectorAll('input[name="editScheduleDose"]').forEach(radio => {
         radio.checked = (radio.value === doseSize);
     });
@@ -1264,13 +1495,13 @@ function editSchedule(scheduleId) {
     document.getElementById('edit_day_sat').checked = schedule.saturday;
     document.getElementById('edit_day_sun').checked = schedule.sunday;
 
-    // Mostra o modal
+    // Mostra o modal com overlay ativo
     closeAllModals();
-    document.getElementById('editScheduleModal').classList.add('active');
+    showModal('editScheduleModal');
 }
 
 async function saveScheduleEdit() {
-    const scheduleId = document.getElementById('editScheduleId').value;
+    const scheduleId = parseInt(document.getElementById('editScheduleId').value);
     const timeInput = document.getElementById('editScheduleTime').value;
     const doseRadio = document.querySelector('input[name="editScheduleDose"]:checked');
 
@@ -1281,12 +1512,15 @@ async function saveScheduleEdit() {
 
     const [hour, minute] = timeInput.split(':').map(Number);
     const dose = doseRadio ? doseRadio.value : 'medium';
-    const amounts = { small: 50, medium: 100, large: 150 };
+    const existingSchedule = state.schedules.find(s => s.id === scheduleId);
+    const scheduleDevice = existingSchedule ? state.devices.find(d => d.id === existingSchedule.device_id) : null;
+    const baseGrams = getDevicePortionGrams(scheduleDevice);
+    const mult = DOSE_CONFIG[dose]?.multiplier || 2;
 
     const updateData = {
         hour,
         minute,
-        amount: amounts[dose],
+        amount: baseGrams * mult,
         monday: document.getElementById('edit_day_mon').checked,
         tuesday: document.getElementById('edit_day_tue').checked,
         wednesday: document.getElementById('edit_day_wed').checked,
@@ -1425,7 +1659,7 @@ async function saveDeviceEdit() {
 }
 
 // ===================================
-// PORTION CALIBRATION (MOTOR TURNS)
+// PORTION & MOTOR CALIBRATION
 // ===================================
 
 function clampPortionTurns(turns) {
@@ -1435,9 +1669,29 @@ function clampPortionTurns(turns) {
     return Number(Math.max(MIN_PORTION_TURNS, Math.min(MAX_PORTION_TURNS, stepped)).toFixed(2));
 }
 
+function getSelectedPortionDelayUs() {
+    const radio = document.querySelector('input[name="portionMotorDelay"]:checked');
+    const val = Number(radio?.value);
+    return Number.isFinite(val) && val >= 900 ? val : DEFAULT_MOTOR_DELAY_US;
+}
+
+function getSelectedPortionGrams() {
+    const input = document.getElementById('portionGramsInput');
+    const val = Math.round(Number(input?.value));
+    if (!Number.isFinite(val) || val < MIN_PORTION_GRAMS) return DEFAULT_PORTION_GRAMS;
+    return Math.min(MAX_PORTION_GRAMS, val);
+}
+
+function refreshPortionPreview() {
+    const slider = document.getElementById('portionTurnsSlider');
+    if (slider) onPortionSliderInput(slider.value);
+}
+
 function onPortionSliderInput(rawValue) {
     const turns = clampPortionTurns(rawValue);
     const steps = Math.round(turns * MOTOR_STEPS_PER_REV);
+    const delayUs = getSelectedPortionDelayUs();
+    const grams = getSelectedPortionGrams();
     const slider = document.getElementById('portionTurnsSlider');
 
     if (slider) {
@@ -1454,7 +1708,7 @@ function onPortionSliderInput(rawValue) {
 
     const meta = document.getElementById('portionStepsMeta');
     if (meta) {
-        meta.textContent = `${formatMotorSeconds(steps)} • ${steps.toLocaleString('pt-BR')} passos`;
+        meta.textContent = `${formatMotorSeconds(steps, delayUs)} • ${steps.toLocaleString('pt-BR')} passos`;
     }
 
     const previewMap = [
@@ -1466,7 +1720,7 @@ function onPortionSliderInput(rawValue) {
         const turnsEl = document.getElementById(`portionPreview${key}`);
         const timeEl = document.getElementById(`portionPreview${key}Time`);
         if (turnsEl) turnsEl.textContent = formatTurnsPtBR(turns * mult);
-        if (timeEl) timeEl.textContent = formatMotorSeconds(steps * mult);
+        if (timeEl) timeEl.textContent = `~${grams * mult}g • ${formatMotorSeconds(steps * mult, delayUs)}`;
     });
 }
 
@@ -1478,7 +1732,23 @@ function stepPortionSlider(delta) {
 }
 
 function resetPortionSlider() {
+    const gramsInput = document.getElementById('portionGramsInput');
+    if (gramsInput) gramsInput.value = String(DEFAULT_PORTION_GRAMS);
+    const reverseToggle = document.getElementById('portionReverseToggle');
+    if (reverseToggle) reverseToggle.checked = false;
+    const fastRadio = document.querySelector('input[name="portionMotorDelay"][value="1200"]');
+    if (fastRadio) fastRadio.checked = true;
     onPortionSliderInput(DEFAULT_PORTION_STEPS / MOTOR_STEPS_PER_REV);
+}
+
+function selectClosestMotorDelayPreset(delayUs) {
+    const presets = [1200, 1800, 2500];
+    let best = presets[0];
+    for (const p of presets) {
+        if (Math.abs(p - delayUs) < Math.abs(best - delayUs)) best = p;
+    }
+    const radio = document.querySelector(`input[name="portionMotorDelay"][value="${best}"]`);
+    if (radio) radio.checked = true;
 }
 
 function showPortionModal(deviceId) {
@@ -1488,30 +1758,42 @@ function showPortionModal(deviceId) {
         return;
     }
 
-    const isOnline = device.is_online || device.online;
+    const isOnline = device.is_online || device.online || device.status === 'online';
     const powerSaveEnabled = device.power_save === 1 || device.power_save === true;
 
     document.getElementById('portionDeviceId').value = device.id;
     document.getElementById('portionDeviceName').textContent = device.name || device.device_id;
     document.getElementById('portionDeviceStatus').textContent = isOnline ? 'Online' : 'Offline';
 
+    const gramsInput = document.getElementById('portionGramsInput');
+    if (gramsInput) gramsInput.value = String(getDevicePortionGrams(device));
+
+    const reverseToggle = document.getElementById('portionReverseToggle');
+    if (reverseToggle) reverseToggle.checked = device.motor_reverse === true || device.motor_reverse === 1;
+
+    selectClosestMotorDelayPreset(getDeviceMotorDelayUs(device));
+
     const hintEl = document.getElementById('portionDeviceHint');
     const testBtn = document.getElementById('testPortionBtn');
+    const unjamBtn = document.getElementById('unjamMotorBtn');
 
     if (!isOnline) {
-        hintEl.textContent = 'Dispositivo offline: você pode salvar o novo giro agora e ele será sincronizado assim que reconectar. Para usar o teste imediato, ligue o alimentador.';
+        hintEl.textContent = 'Dispositivo offline: você pode salvar a calibração agora e ela será sincronizada assim que reconectar. Para testar ou destravar agora, ligue o alimentador.';
         hintEl.style.display = 'block';
         testBtn.disabled = true;
         testBtn.title = 'Dispositivo offline';
+        if (unjamBtn) { unjamBtn.disabled = true; unjamBtn.title = 'Dispositivo offline'; }
     } else if (powerSaveEnabled) {
-        hintEl.textContent = 'Modo Economia ativo (Deep Sleep): o teste só executa quando o ESP32 acordar. Desative temporariamente o Modo Economia para calibrar em tempo real.';
+        hintEl.textContent = 'Modo Economia ativo (Deep Sleep): testes e destravamento só executam quando o ESP32 acordar. Desative temporariamente o Modo Economia para calibrar em tempo real.';
         hintEl.style.display = 'block';
         testBtn.disabled = false;
         testBtn.title = '';
+        if (unjamBtn) { unjamBtn.disabled = false; unjamBtn.title = ''; }
     } else {
         hintEl.style.display = 'none';
         testBtn.disabled = false;
         testBtn.title = '';
+        if (unjamBtn) { unjamBtn.disabled = false; unjamBtn.title = ''; }
     }
 
     onPortionSliderInput(getDevicePortionTurns(device));
@@ -1526,11 +1808,17 @@ async function testPortionNow() {
 
     const turns = clampPortionTurns(slider.value);
     const steps = Math.round(turns * MOTOR_STEPS_PER_REV);
+    const motorReverse = Boolean(document.getElementById('portionReverseToggle')?.checked);
+    const motorStepDelayUs = getSelectedPortionDelayUs();
 
     if (testBtn) testBtn.disabled = true;
 
     try {
-        const result = await api.testDevicePortion(deviceId, steps);
+        const result = await api.testDevicePortion(deviceId, {
+            portion_steps: steps,
+            motor_reverse: motorReverse,
+            motor_step_delay_us: motorStepDelayUs,
+        });
         if (result.success) {
             showToast(`Teste enviado (${formatTurnsPtBR(turns)})! O motor deve girar em até 5s.`, 'success');
         } else {
@@ -1542,9 +1830,34 @@ async function testPortionNow() {
     } finally {
         setTimeout(() => {
             const device = state.devices.find(d => d.id === deviceId);
-            const isOnline = device && (device.is_online || device.online);
+            const isOnline = device && (device.is_online || device.online || device.status === 'online');
             if (testBtn && isOnline) testBtn.disabled = false;
         }, 3000);
+    }
+}
+
+async function unjamPortionMotor() {
+    const deviceId = parseInt(document.getElementById('portionDeviceId').value);
+    const unjamBtn = document.getElementById('unjamMotorBtn');
+    if (!deviceId) return;
+
+    if (unjamBtn) unjamBtn.disabled = true;
+    try {
+        const result = await api.unjamDevice(deviceId);
+        if (result.success) {
+            showToast('Destravamento (vai-e-vem) enviado! Aguarde até 5s.', 'success');
+        } else {
+            showToast(result.message || 'Erro ao enviar destravamento', 'error');
+        }
+    } catch (error) {
+        console.error('Unjam error:', error);
+        showToast(error.message || 'Erro ao destravar motor', 'error');
+    } finally {
+        setTimeout(() => {
+            const device = state.devices.find(d => d.id === deviceId);
+            const isOnline = device && (device.is_online || device.online || device.status === 'online');
+            if (unjamBtn && isOnline) unjamBtn.disabled = false;
+        }, 4000);
     }
 }
 
@@ -1555,24 +1868,198 @@ async function savePortionSetting() {
 
     const turns = clampPortionTurns(slider.value);
     const steps = Math.round(turns * MOTOR_STEPS_PER_REV);
+    const gramsRaw = Number(document.getElementById('portionGramsInput')?.value);
+    if (!Number.isInteger(gramsRaw) || gramsRaw < MIN_PORTION_GRAMS || gramsRaw > MAX_PORTION_GRAMS) {
+        showToast(`Informe um peso inteiro entre ${MIN_PORTION_GRAMS}g e ${MAX_PORTION_GRAMS}g`, 'error');
+        return;
+    }
+    const motorReverse = Boolean(document.getElementById('portionReverseToggle')?.checked);
+    const motorStepDelayUs = getSelectedPortionDelayUs();
 
     try {
-        const result = await api.updateDevicePortion(deviceId, steps);
+        const result = await api.updateDevicePortion(deviceId, {
+            portion_steps: steps,
+            portion_grams: gramsRaw,
+            motor_reverse: motorReverse,
+            motor_step_delay_us: motorStepDelayUs,
+        });
         if (result.success) {
             const device = state.devices.find(d => d.id === deviceId);
+            const gramsChanged = device && getDevicePortionGrams(device) !== gramsRaw;
             if (device) {
                 device.portion_steps = result.data?.portion_steps ?? steps;
                 device.portion_turns = result.data?.portion_turns ?? turns;
+                device.portion_grams = result.data?.portion_grams ?? gramsRaw;
+                device.motor_reverse = result.data?.motor_reverse ?? motorReverse;
+                device.motor_step_delay_us = result.data?.motor_step_delay_us ?? motorStepDelayUs;
             }
             renderDevicesList();
-            showToast(`1 porção salva: ${formatTurnsPtBR(turns)}! Sincronizando com o ESP32...`, 'success');
+            if (gramsChanged) {
+                await loadSchedules();
+            }
+            showToast(`Calibração salva: ${formatTurnsPtBR(turns)} (~${gramsRaw}g)! Sincronizando com o ESP32...`, 'success');
             closeAllModals();
         } else {
-            showToast(result.message || 'Erro ao salvar porção', 'error');
+            showToast(result.message || 'Erro ao salvar calibração', 'error');
         }
     } catch (error) {
         console.error('Save portion error:', error);
-        showToast(error.message || 'Erro ao salvar porção', 'error');
+        showToast(error.message || 'Erro ao salvar calibração', 'error');
+    }
+}
+
+// ===================================
+// SENSOR HC-SR04 CALIBRATION
+// ===================================
+
+function getLiveSensorDistanceCm(device) {
+    if (!device) return null;
+    const status = state.deviceStatus[device.device_id];
+    const dist = safeNumber(status?.distance_cm ?? device.distance_cm, 0, 400);
+    return dist;
+}
+
+function refreshSensorLiveReading(device) {
+    const el = document.getElementById('sensorCurrentReading');
+    if (!el || !device) return;
+    const dist = getLiveSensorDistanceCm(device);
+    const status = state.deviceStatus[device.device_id];
+    const level = safeNumber(status?.food_level ?? device.food_level, 0, 100);
+
+    if (dist !== null) {
+        const distStr = dist.toLocaleString('pt-BR', { maximumFractionDigits: 1 });
+        el.textContent = level !== null ? `${distStr} cm (${level}% atual)` : `${distStr} cm`;
+    } else if (level !== null) {
+        el.textContent = `${level}% (clique em "Ler agora" para medir em cm)`;
+    } else {
+        el.textContent = 'Sem leitura ainda — clique em "Ler agora"';
+    }
+}
+
+function updateSensorPreview() {
+    const deviceId = parseInt(document.getElementById('sensorDeviceId')?.value);
+    const device = state.devices.find(d => d.id === deviceId);
+    const dist = getLiveSensorDistanceCm(device);
+    const full = Number(document.getElementById('sensorDistFull')?.value);
+    const empty = Number(document.getElementById('sensorDistEmpty')?.value);
+    const pctEl = document.getElementById('sensorPreviewPercent');
+    const fillEl = document.getElementById('sensorPreviewFill');
+    if (!pctEl || !fillEl) return;
+
+    if (!Number.isFinite(full) || !Number.isFinite(empty) || empty < full + 3) {
+        pctEl.textContent = 'Vazio deve ser ≥ Cheio + 3 cm';
+        fillEl.style.width = '0%';
+        return;
+    }
+
+    if (dist === null) {
+        pctEl.textContent = 'Sem distância medida';
+        fillEl.style.width = '0%';
+        return;
+    }
+
+    let pct;
+    if (dist <= full) pct = 100;
+    else if (dist >= empty) pct = 0;
+    else pct = Math.round((100 * (empty - dist)) / (empty - full));
+
+    pctEl.textContent = `${pct}% (${dist.toLocaleString('pt-BR', { maximumFractionDigits: 1 })} cm)`;
+    fillEl.style.width = `${pct}%`;
+    fillEl.className = `food-level-fill ${pct > 50 ? 'level-high' : pct > 20 ? 'level-medium' : 'level-low'}`;
+}
+
+function showSensorModal(deviceId) {
+    const device = state.devices.find(d => d.id === deviceId);
+    if (!device) {
+        showToast('Dispositivo não encontrado', 'error');
+        return;
+    }
+
+    const isOnline = device.is_online || device.online || device.status === 'online';
+    document.getElementById('sensorDeviceId').value = device.id;
+    document.getElementById('sensorDeviceName').textContent = device.name || device.device_id;
+    document.getElementById('sensorDeviceStatus').textContent = isOnline ? 'Online' : 'Offline';
+    document.getElementById('sensorDistFull').value = String(device.sensor_dist_full ?? 3);
+    document.getElementById('sensorDistEmpty').value = String(device.sensor_dist_empty ?? 30);
+
+    const readBtn = document.getElementById('sensorReadNowBtn');
+    if (readBtn) {
+        readBtn.disabled = !isOnline;
+        readBtn.title = isOnline ? '' : 'Dispositivo offline';
+    }
+
+    refreshSensorLiveReading(device);
+    updateSensorPreview();
+    showModal('sensorModal');
+}
+
+async function requestSensorReading() {
+    const deviceId = parseInt(document.getElementById('sensorDeviceId').value);
+    const device = state.devices.find(d => d.id === deviceId);
+    if (!device) return;
+
+    try {
+        await api.checkDeviceLevel(device.device_id);
+        showToast('Leitura solicitada! Aguardando distância do ESP32 (até 5s)...', 'info');
+    } catch (error) {
+        console.error('Request sensor reading error:', error);
+        showToast(error.message || 'Erro ao solicitar leitura do sensor', 'error');
+    }
+}
+
+function useLiveSensorDistance(target) {
+    const deviceId = parseInt(document.getElementById('sensorDeviceId').value);
+    const device = state.devices.find(d => d.id === deviceId);
+    const dist = getLiveSensorDistanceCm(device);
+
+    if (dist === null) {
+        showToast('Clique em "Ler agora" primeiro para medir a distância real do sensor.', 'warning');
+        return;
+    }
+
+    const rounded = Math.max(2, Math.min(200, Math.round(dist)));
+    const inputId = target === 'full' ? 'sensorDistFull' : 'sensorDistEmpty';
+    document.getElementById(inputId).value = String(rounded);
+    updateSensorPreview();
+}
+
+function resetSensorDefaults() {
+    document.getElementById('sensorDistFull').value = '3';
+    document.getElementById('sensorDistEmpty').value = '30';
+    updateSensorPreview();
+}
+
+async function saveSensorCalibration() {
+    const deviceId = parseInt(document.getElementById('sensorDeviceId').value);
+    const full = Math.round(Number(document.getElementById('sensorDistFull').value));
+    const empty = Math.round(Number(document.getElementById('sensorDistEmpty').value));
+
+    if (!Number.isInteger(full) || !Number.isInteger(empty) || full < 2 || empty > 200) {
+        showToast('Use distâncias inteiras entre 2 e 200 cm', 'error');
+        return;
+    }
+    if (empty < full + 3) {
+        showToast('A distância de reservatório VAZIO precisa ser pelo menos 3 cm maior que CHEIO', 'error');
+        return;
+    }
+
+    try {
+        const result = await api.updateDeviceSensor(deviceId, full, empty);
+        if (result.success) {
+            const device = state.devices.find(d => d.id === deviceId);
+            if (device) {
+                device.sensor_dist_full = full;
+                device.sensor_dist_empty = empty;
+            }
+            renderDevicesList();
+            showToast(`Sensor calibrado (${full}–${empty} cm)! Sincronizando com o ESP32...`, 'success');
+            closeAllModals();
+        } else {
+            showToast(result.message || 'Erro ao salvar sensor', 'error');
+        }
+    } catch (error) {
+        console.error('Save sensor error:', error);
+        showToast(error.message || 'Erro ao salvar calibração do sensor', 'error');
     }
 }
 
@@ -1659,13 +2146,20 @@ function updatePetSelects() {
     }
 }
 
-function showFeedNowModal() {
+function showFeedNowModal(preselectedPetId = null) {
     updatePetSelects();
-    // Reset form
-    document.getElementById('feedPetSelect').value = '';
-    document.getElementById('feedPetInfo').style.display = 'none';
+    // Reset form (ou pré-seleciona o pet quando clicado no card do Dashboard)
+    const select = document.getElementById('feedPetSelect');
     document.querySelector('input[name="feedDose"][value="small"]').checked = true;
-    updateModalDosePreviews('feedNowModal', null);
+
+    if (preselectedPetId && state.pets.some(p => p.id === preselectedPetId)) {
+        select.value = String(preselectedPetId);
+        updateFeedPetInfo();
+    } else {
+        select.value = '';
+        document.getElementById('feedPetInfo').style.display = 'none';
+        updateModalDosePreviews('feedNowModal', null);
+    }
 
     document.getElementById('modalOverlay').classList.add('active');
     document.getElementById('feedNowModal').classList.add('active');
@@ -1763,6 +2257,7 @@ function getPetEmoji(type) {
     const emojis = {
         cat: '🐱',
         dog: '🐶',
+        bird: '🐦',
         other: '🐾',
     };
     return emojis[type] || '🐾';
@@ -1772,6 +2267,7 @@ function getPetTypeLabel(type) {
     const labels = {
         cat: 'Gato',
         dog: 'Cachorro',
+        bird: 'Pássaro',
         other: 'Outro',
     };
     return labels[type] || type;
@@ -1817,6 +2313,10 @@ document.addEventListener('click', (ev) => {
             showPortionModal(id);
             break;
         }
+        case 'calibrate-sensor': {
+            showSensorModal(id);
+            break;
+        }
         case 'edit-device': {
             const device = state.devices.find((d) => d.id === id);
             if (device) showEditDeviceModal(device.id, device.name);
@@ -1827,6 +2327,13 @@ document.addEventListener('click', (ev) => {
             if (device) unlinkDevice(device.id, device.name);
             break;
         }
+    }
+});
+
+// Fecha qualquer modal aberto ao pressionar Escape
+document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && document.querySelector('.modal.active')) {
+        closeAllModals();
     }
 });
 

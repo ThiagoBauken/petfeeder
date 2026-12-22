@@ -196,6 +196,115 @@ async function j(method, path, body, headers = {}) {
   // Consome o sync pendente
   await j('GET', `/api/devices/${DEV_A}/commands`, undefined, { 'X-Device-Secret': secretA });
 
+  section('Motor avançado: peso real (g), sentido invertido, torque e destravar');
+  r = await j('PUT', `/api/devices/${devAId}/portion`, { portion_grams: 1 }, auth);
+  ok(r.status === 400, 'portion_grams abaixo do mínimo -> 400');
+  r = await j('PUT', `/api/devices/${devAId}/portion`, { motor_step_delay_us: 100 }, auth);
+  ok(r.status === 400, 'motor_step_delay_us fora da faixa -> 400');
+  r = await j('PUT', `/api/devices/${devAId}/portion`, { motor_reverse: 'sim' }, auth);
+  ok(r.status === 400, 'motor_reverse não-booleano -> 400');
+
+  r = await j('PUT', `/api/devices/${devAId}/portion`, {
+    portion_steps: 8192,
+    portion_grams: 30,
+    motor_reverse: true,
+    motor_step_delay_us: 2500,
+  }, auth);
+  ok(
+    r.data?.success &&
+      r.data?.data?.portion_grams === 30 &&
+      r.data?.data?.motor_reverse === true &&
+      r.data?.data?.motor_step_delay_us === 2500,
+    'salva peso real (30g), sentido reverso e torque (2500us)'
+  );
+  // Consome o sync enfileirado
+  await j('GET', `/api/devices/${DEV_A}/commands`, undefined, { 'X-Device-Secret': secretA });
+
+  r = await j('GET', '/api/schedules', undefined, auth);
+  const rescaledRex = r.data?.data?.find((s) => s.id === sid);
+  ok(rescaledRex?.amount === 30, `horário pequeno existente reescalado para 30g (veio ${rescaledRex?.amount})`);
+
+  r = await j('GET', `/api/devices/${DEV_A}/schedules`, undefined, { 'X-Device-Secret': secretA });
+  ok(
+    r.data?.motor_reverse === true &&
+      r.data?.motor_step_delay_us === 2500 &&
+      r.data?.data?.[0]?.size === 'small',
+    'ESP32 recebe motor_reverse, motor_step_delay_us e mantém dose small no /schedules'
+  );
+
+  r = await j('POST', '/api/feed/now', { deviceId: devAId, petId: petA, amount: 60 }, auth);
+  ok(r.data?.success, 'alimentar dose média calibrada (2x30g = 60g)');
+  r = await j('GET', `/api/devices/${DEV_A}/commands`, undefined, { 'X-Device-Secret': secretA });
+  ok(
+    r.data?.command === 'feed' &&
+      r.data?.size === 'medium' &&
+      r.data?.steps === 16384 &&
+      r.data?.reverse === true &&
+      r.data?.step_delay_us === 2500,
+    'feed leva size=medium, steps=16384, reverse=true e step_delay_us=2500'
+  );
+
+  r = await j('POST', '/api/feed/log', { device_id: DEV_A, size: 'large', trigger: 'scheduled', pet_name: 'Rex' }, { 'X-Device-Secret': secretA });
+  ok(r.data?.success, 'feed/log com peso calibrado (30g/porção)');
+  r = await j('GET', `/api/feed/history?pet_id=${petA}`, undefined, auth);
+  ok(r.data?.data?.some((h) => h.amount === 90), 'histórico grava 90g reais para dose grande (3x30g)');
+
+  const histBeforeUnjam = (await j('GET', '/api/feed/history', undefined, auth)).data?.data?.length || 0;
+  r = await j('POST', `/api/devices/${devCId}/unjam`, undefined, auth);
+  ok(r.status === 404, 'destravar dispositivo de outra conta -> 404');
+  r = await j('POST', `/api/devices/${devAId}/unjam`, undefined, auth);
+  ok(r.data?.success, 'destravar motor enfileira comando');
+  r = await j('GET', `/api/devices/${DEV_A}/commands`, undefined, { 'X-Device-Secret': secretA });
+  ok(r.data?.command === 'unjam' && r.data?.steps === 2048 && r.data?.step_delay_us === 2500, 'ESP32 recebe comando unjam');
+  const histAfterUnjam = (await j('GET', '/api/feed/history', undefined, auth)).data?.data?.length || 0;
+  ok(histAfterUnjam === histBeforeUnjam, 'destravar motor não entra no histórico');
+
+  section('Calibração do sensor HC-SR04 e distância real');
+  r = await j('PUT', `/api/devices/${devAId}/sensor`, { sensor_dist_full: 20, sensor_dist_empty: 21 }, auth);
+  ok(r.status === 400, 'sensor com vazio < cheio + 3cm -> 400');
+  r = await j('PUT', `/api/devices/${devCId}/sensor`, { sensor_dist_full: 5, sensor_dist_empty: 40 }, auth);
+  ok(r.status === 404, 'calibrar sensor de outra conta -> 404');
+  r = await j('PUT', `/api/devices/${devAId}/sensor`, { sensor_dist_full: 5, sensor_dist_empty: 42 }, auth);
+  ok(r.data?.success && r.data?.data?.sensor_dist_full === 5 && r.data?.data?.sensor_dist_empty === 42, 'salva distâncias do sensor (5–42 cm)');
+  r = await j('GET', `/api/devices/${DEV_A}/schedules`, undefined, { 'X-Device-Secret': secretA });
+  ok(r.data?.sensor_dist_full === 5 && r.data?.sensor_dist_empty === 42, 'ESP32 recebe sensor_dist_full/empty no /schedules');
+  // Consome sync + check_level enfileirados pela calibração do sensor
+  const c1 = await j('GET', `/api/devices/${DEV_A}/commands`, undefined, { 'X-Device-Secret': secretA });
+  const c2 = await j('GET', `/api/devices/${DEV_A}/commands`, undefined, { 'X-Device-Secret': secretA });
+  ok(c1.data?.command === 'sync' && c2.data?.command === 'check_level', 'calibrar sensor enfileira sync seguido de check_level');
+
+  r = await j('POST', `/api/devices/${DEV_A}/status`, { food_level: 65, distance_cm: 18.46, mode: 'active' }, { 'X-Device-Secret': secretA });
+  ok(r.data?.success, 'status com distance_cm válido');
+  r = await j('GET', `/api/devices/${DEV_A}/status`, undefined, auth);
+  ok(r.data?.data?.distance_cm === 18.5, `distance_cm retornado arredondado (18.5, veio ${r.data?.data?.distance_cm})`);
+
+  section('Filtros reais do histórico, pausar todos e limpeza de órfãos');
+  r = await j('POST', '/api/feed/now', { deviceId: devBId, petId: petB, amount: 50 }, auth);
+  ok(r.data?.success, 'alimenta pet B para testar filtros');
+  r = await j('GET', `/api/feed/history?pet_id=${petB}&days=7`, undefined, auth);
+  ok(r.data?.data?.length >= 1 && r.data.data.every((h) => h.pet_id === petB), 'filtro pet_id devolve apenas registros do pet B');
+  r = await j('GET', `/api/feed/history?device_id=${devAId}&days=7`, undefined, auth);
+  ok(r.data?.data?.length >= 1 && r.data.data.every((h) => h.device_id === DEV_A), 'filtro device_id devolve apenas registros do dispositivo A');
+
+  r = await j('PUT', '/api/schedules/bulk-active', { active: false }, auth);
+  ok(r.data?.success, 'pausar todos os horários');
+  r = await j('GET', `/api/devices/${DEV_A}/schedules`, undefined, { 'X-Device-Secret': secretA });
+  ok((r.data?.data || []).length === 0, 'ESP32 recebe 0 horários ativos quando todos estão pausados');
+  r = await j('PUT', '/api/schedules/bulk-active', { active: true }, auth);
+  ok(r.data?.success, 'reativar todos os horários');
+  r = await j('GET', `/api/devices/${DEV_A}/schedules`, undefined, { 'X-Device-Secret': secretA });
+  ok((r.data?.data || []).length === 1, 'ESP32 volta a receber horário ativo após reativar');
+
+  // Limpeza de horários órfãos ao excluir pet
+  r = await j('POST', '/api/pets', { deviceId: devBId, name: 'TempPet', type: 'bird', compartment: 2, dailyAmount: 30 }, auth);
+  const tempPetId = r.data?.data?.id;
+  r = await j('POST', '/api/schedules', { petId: tempPetId, hour: 11, minute: 15, amount: 50, days: dias }, auth);
+  const tempSchedId = r.data?.data?.id;
+  r = await j('DELETE', `/api/pets/${tempPetId}`, undefined, auth);
+  ok(r.data?.success, 'excluir pet temporário');
+  r = await j('GET', '/api/schedules', undefined, auth);
+  ok(!r.data?.data?.some((s) => s.id === tempSchedId), 'horário órfão do pet excluído foi removido automaticamente');
+
   r = await j('POST', `/api/devices/${devAId}/restart`, undefined, auth);
   ok(r.data?.success, 'reiniciar enfileira comando');
   let gotRestart = false;

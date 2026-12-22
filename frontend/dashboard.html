@@ -264,7 +264,7 @@
                         <div class="dose-card">
                             <i class="fas fa-drumstick-bite"></i>
                             <span class="dose-name">Pequena</span>
-                            <span class="dose-amount">1 porção (~50g)</span>
+                            <span class="dose-amount" data-dose-grams="small">1 porção (~50g)</span>
                             <span class="dose-steps" data-dose-preview="small">1,5 voltas</span>
                         </div>
                     </label>
@@ -274,7 +274,7 @@
                             <i class="fas fa-drumstick-bite"></i>
                             <i class="fas fa-drumstick-bite"></i>
                             <span class="dose-name">Média</span>
-                            <span class="dose-amount">2 porções (~100g)</span>
+                            <span class="dose-amount" data-dose-grams="medium">2 porções (~100g)</span>
                             <span class="dose-steps" data-dose-preview="medium">3 voltas</span>
                         </div>
                     </label>
@@ -285,7 +285,7 @@
                             <i class="fas fa-drumstick-bite"></i>
                             <i class="fas fa-drumstick-bite"></i>
                             <span class="dose-name">Grande</span>
-                            <span class="dose-amount">3 porções (~150g)</span>
+                            <span class="dose-amount" data-dose-grams="large">3 porções (~150g)</span>
                             <span class="dose-steps" data-dose-preview="large">4,5 voltas</span>
                         </div>
                     </label>
@@ -413,7 +413,7 @@
                         <div class="dose-card">
                             <i class="fas fa-drumstick-bite"></i>
                             <span class="dose-name">Pequena</span>
-                            <span class="dose-amount">1 porção (~50g)</span>
+                            <span class="dose-amount" data-dose-grams="small">1 porção (~50g)</span>
                             <span class="dose-steps" data-dose-preview="small">1,5 voltas</span>
                         </div>
                     </label>
@@ -423,7 +423,7 @@
                             <i class="fas fa-drumstick-bite"></i>
                             <i class="fas fa-drumstick-bite"></i>
                             <span class="dose-name">Média</span>
-                            <span class="dose-amount">2 porções (~100g)</span>
+                            <span class="dose-amount" data-dose-grams="medium">2 porções (~100g)</span>
                             <span class="dose-steps" data-dose-preview="medium">3 voltas</span>
                         </div>
                     </label>
@@ -434,7 +434,7 @@
                             <i class="fas fa-drumstick-bite"></i>
                             <i class="fas fa-drumstick-bite"></i>
                             <span class="dose-name">Grande</span>
-                            <span class="dose-amount">3 porções (~150g)</span>
+                            <span class="dose-amount" data-dose-grams="large">3 porções (~150g)</span>
                             <span class="dose-steps" data-dose-preview="large">4,5 voltas</span>
                         </div>
                     </label>
@@ -488,7 +488,7 @@
                         <input type="radio" name="editScheduleDose" value="small">
                         <div class="dose-card">
                             <span class="dose-name">Pequena</span>
-                            <span class="dose-amount">1 porção (~50g)</span>
+                            <span class="dose-amount" data-dose-grams="small">1 porção (~50g)</span>
                             <span class="dose-steps" data-dose-preview="small">1,5 voltas</span>
                         </div>
                     </label>
@@ -496,7 +496,7 @@
                         <input type="radio" name="editScheduleDose" value="medium">
                         <div class="dose-card">
                             <span class="dose-name">Média</span>
-                            <span class="dose-amount">2 porções (~100g)</span>
+                            <span class="dose-amount" data-dose-grams="medium">2 porções (~100g)</span>
                             <span class="dose-steps" data-dose-preview="medium">3 voltas</span>
                         </div>
                     </label>
@@ -504,7 +504,7 @@
                         <input type="radio" name="editScheduleDose" value="large">
                         <div class="dose-card">
                             <span class="dose-name">Grande</span>
-                            <span class="dose-amount">3 porções (~150g)</span>
+                            <span class="dose-amount" data-dose-grams="large">3 porções (~150g)</span>
                             <span class="dose-steps" data-dose-preview="large">4,5 voltas</span>
                         </div>
                     </label>
@@ -576,10 +576,10 @@
         </div>
     </div>
 
-    <!-- Portion Calibration Modal -->
+    <!-- Portion & Motor Calibration Modal -->
     <div id="portionModal" class="modal">
         <div class="modal-header">
-            <h3><i class="fas fa-sliders-h"></i> Ajustar Porção (Giro do Motor)</h3>
+            <h3><i class="fas fa-sliders-h"></i> Ajustar Motor &amp; Porção</h3>
             <button class="modal-close" onclick="closeAllModals()">&times;</button>
         </div>
         <div class="modal-body">
@@ -632,22 +632,65 @@
             </div>
 
             <div class="form-group">
+                <label for="portionGramsInput"><i class="fas fa-balance-scale"></i> Peso real de 1 porção na balança (g):</label>
+                <input type="number" id="portionGramsInput" min="5" max="500" step="1" value="50" oninput="refreshPortionPreview()">
+                <div class="help-text">Opcional: pese 1 teste na balança e coloque aqui para o histórico e a meta diária ficarem exatos.</div>
+            </div>
+
+            <div class="form-group">
+                <label><i class="fas fa-tachometer-alt"></i> Velocidade / Torque do Motor:</label>
+                <div class="motor-speed-selector">
+                    <label class="motor-speed-option">
+                        <input type="radio" name="portionMotorDelay" value="1200" checked onchange="refreshPortionPreview()">
+                        <div class="motor-speed-card">
+                            <strong>Rápido</strong>
+                            <span>Padrão (1,2 ms)</span>
+                        </div>
+                    </label>
+                    <label class="motor-speed-option">
+                        <input type="radio" name="portionMotorDelay" value="1800" onchange="refreshPortionPreview()">
+                        <div class="motor-speed-card">
+                            <strong>Equilibrado</strong>
+                            <span>Mais firme (1,8 ms)</span>
+                        </div>
+                    </label>
+                    <label class="motor-speed-option">
+                        <input type="radio" name="portionMotorDelay" value="2500" onchange="refreshPortionPreview()">
+                        <div class="motor-speed-card">
+                            <strong>Mais torque</strong>
+                            <span>Grão pesado (2,5 ms)</span>
+                        </div>
+                    </label>
+                </div>
+            </div>
+
+            <div class="form-group">
+                <label class="reverse-switch-row" for="portionReverseToggle">
+                    <div>
+                        <span class="reverse-switch-title"><i class="fas fa-exchange-alt"></i> Inverter sentido de giro</span>
+                        <div class="help-text" style="margin-top: 2px;">Ative se a rosca/tambor estiver girando ao contrário sem precisar mexer nos fios.</div>
+                    </div>
+                    <input type="checkbox" id="portionReverseToggle" class="native-switch" role="switch" switch>
+                </label>
+            </div>
+
+            <div class="form-group">
                 <label>Equivalência das doses:</label>
                 <div class="portion-preview-grid">
                     <div class="portion-preview-card">
                         <span class="portion-preview-title">Pequena (1×)</span>
                         <strong id="portionPreviewSmall">1,5 voltas</strong>
-                        <small id="portionPreviewSmallTime">~7s</small>
+                        <small id="portionPreviewSmallTime">~50g • ~7s</small>
                     </div>
                     <div class="portion-preview-card">
                         <span class="portion-preview-title">Média (2×)</span>
                         <strong id="portionPreviewMedium">3 voltas</strong>
-                        <small id="portionPreviewMediumTime">~15s</small>
+                        <small id="portionPreviewMediumTime">~100g • ~15s</small>
                     </div>
                     <div class="portion-preview-card">
                         <span class="portion-preview-title">Grande (3×)</span>
                         <strong id="portionPreviewLarge">4,5 voltas</strong>
-                        <small id="portionPreviewLargeTime">~22s</small>
+                        <small id="portionPreviewLargeTime">~150g • ~22s</small>
                     </div>
                 </div>
             </div>
@@ -656,18 +699,94 @@
                 <button type="button" id="testPortionBtn" class="btn btn-success" onclick="testPortionNow()">
                     <i class="fas fa-play"></i> Testar 1 porção
                 </button>
+                <button type="button" id="unjamMotorBtn" class="btn btn-warning" onclick="unjamPortionMotor()" title="Gira meia volta para trás e meia para frente para soltar grão engasgado">
+                    <i class="fas fa-sync-alt"></i> Destravar
+                </button>
                 <button type="button" class="btn btn-secondary" onclick="resetPortionSlider()">
-                    <i class="fas fa-undo"></i> Padrão (1,5 voltas)
+                    <i class="fas fa-undo"></i> Padrão
                 </button>
             </div>
             <div class="help-text">
-                O teste gira o motor na hora com o valor acima (mesmo antes de salvar) e não entra no histórico de alimentação.
+                <strong>Testar</strong> e <strong>Destravar</strong> acionam o motor com a configuração acima (mesmo antes de salvar) e não entram no histórico.
             </div>
         </div>
         <div class="modal-footer">
             <button class="btn btn-secondary" onclick="closeAllModals()">Cancelar</button>
             <button class="btn btn-primary" onclick="savePortionSetting()">
-                <i class="fas fa-save"></i> Salvar Porção
+                <i class="fas fa-save"></i> Salvar Calibração
+            </button>
+        </div>
+    </div>
+
+    <!-- Sensor HC-SR04 Calibration Modal -->
+    <div id="sensorModal" class="modal">
+        <div class="modal-header">
+            <h3><i class="fas fa-ruler-vertical"></i> Calibrar Sensor de Nível (HC-SR04)</h3>
+            <button class="modal-close" onclick="closeAllModals()">&times;</button>
+        </div>
+        <div class="modal-body">
+            <input type="hidden" id="sensorDeviceId">
+
+            <div class="pet-info-box">
+                <div class="info-row">
+                    <span><i class="fas fa-microchip"></i> Dispositivo:</span>
+                    <strong id="sensorDeviceName">-</strong>
+                </div>
+                <div class="info-row">
+                    <span><i class="fas fa-wifi"></i> Status:</span>
+                    <strong id="sensorDeviceStatus">-</strong>
+                </div>
+            </div>
+
+            <div class="sensor-live-box">
+                <div>
+                    <div class="sensor-live-label">Leitura atual do sensor</div>
+                    <strong id="sensorCurrentReading">Aguardando leitura...</strong>
+                </div>
+                <button type="button" id="sensorReadNowBtn" class="btn btn-sm btn-secondary" onclick="requestSensorReading()">
+                    <i class="fas fa-sync"></i> Ler agora
+                </button>
+            </div>
+
+            <div class="form-row">
+                <div class="form-group">
+                    <label for="sensorDistFull">Distância CHEIO (cm):</label>
+                    <div class="sensor-input-row">
+                        <input type="number" id="sensorDistFull" min="2" max="197" step="1" value="3" oninput="updateSensorPreview()">
+                        <button type="button" class="btn btn-sm btn-outline" onclick="useLiveSensorDistance('full')" title="Preencher com a distância medida agora">
+                            Usar atual
+                        </button>
+                    </div>
+                    <div class="help-text">Distância do sensor até o topo da ração cheia (menor número).</div>
+                </div>
+
+                <div class="form-group">
+                    <label for="sensorDistEmpty">Distância VAZIO (cm):</label>
+                    <div class="sensor-input-row">
+                        <input type="number" id="sensorDistEmpty" min="5" max="200" step="1" value="30" oninput="updateSensorPreview()">
+                        <button type="button" class="btn btn-sm btn-outline" onclick="useLiveSensorDistance('empty')" title="Preencher com a distância medida agora">
+                            Usar atual
+                        </button>
+                    </div>
+                    <div class="help-text">Distância do sensor até o fundo vazio do reservatório (maior número).</div>
+                </div>
+            </div>
+
+            <div id="sensorPreviewBox" class="sensor-preview-box">
+                <div class="sensor-preview-header">
+                    <span>Simulação com a leitura atual:</span>
+                    <strong id="sensorPreviewPercent">--</strong>
+                </div>
+                <div class="food-level-bar">
+                    <div id="sensorPreviewFill" class="food-level-fill level-high" style="width: 0%;"></div>
+                </div>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" onclick="resetSensorDefaults()">Padrão (3 / 30 cm)</button>
+            <button type="button" class="btn btn-secondary" onclick="closeAllModals()">Cancelar</button>
+            <button type="button" class="btn btn-primary" onclick="saveSensorCalibration()">
+                <i class="fas fa-save"></i> Salvar Sensor
             </button>
         </div>
     </div>
