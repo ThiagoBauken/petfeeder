@@ -152,6 +152,49 @@ async function j(method, path, body, headers = {}) {
   ok(r.data?.success, 'alimentar agora');
   r = await j('GET', `/api/devices/${DEV_A}/commands`, undefined, { 'X-Device-Secret': secretA });
   ok(r.data?.command === 'feed', 'ESP32 recebe o comando feed');
+  ok(r.data?.steps === 12288, `comando feed traz steps padrão da dose média (12288, veio ${r.data?.steps})`);
+
+  section('Calibração do giro do motor (1 porção)');
+  r = await j('GET', `/api/devices/${DEV_A}/schedules`, undefined, { 'X-Device-Secret': secretA });
+  ok(r.data?.portion_steps === 6144, 'schedules devolve portion_steps padrão (6144)');
+
+  r = await j('PUT', `/api/devices/${devAId}/portion`, { portion_steps: 500 }, auth);
+  ok(r.status === 400, 'portion_steps abaixo do mínimo -> 400');
+  r = await j('PUT', `/api/devices/${devAId}/portion`, { portion_steps: 99999 }, auth);
+  ok(r.status === 400, 'portion_steps acima do máximo -> 400');
+  r = await j('PUT', `/api/devices/${devAId}/portion`, { portion_steps: 4096.5 }, auth);
+  ok(r.status === 400, 'portion_steps não-inteiro -> 400');
+  r = await j('PUT', `/api/devices/${devCId}/portion`, { portion_steps: 8192 }, auth);
+  ok(r.status === 404, 'ajustar porção de dispositivo de outra conta -> 404');
+
+  r = await j('PUT', `/api/devices/${devAId}/portion`, { portion_steps: 8192 }, auth);
+  ok(r.data?.success && r.data?.data?.portion_steps === 8192 && r.data?.data?.portion_turns === 2, 'salva 1 porção = 8192 passos (2 voltas)');
+  r = await j('GET', `/api/devices/${DEV_A}/commands`, undefined, { 'X-Device-Secret': secretA });
+  ok(r.data?.command === 'sync', 'salvar porção enfileira sync para o ESP32');
+  r = await j('GET', `/api/devices/${DEV_A}/schedules`, undefined, { 'X-Device-Secret': secretA });
+  ok(r.data?.portion_steps === 8192, 'ESP32 recebe novo portion_steps (8192) no /schedules');
+
+  r = await j('POST', '/api/feed/now', { deviceId: devAId, petId: petA, amount: 150 }, auth);
+  ok(r.data?.success, 'alimentar dose grande após calibrar');
+  r = await j('GET', `/api/devices/${DEV_A}/commands`, undefined, { 'X-Device-Secret': secretA });
+  ok(r.data?.command === 'feed' && r.data?.size === 'large' && r.data?.steps === 24576, 'dose grande usa 3x o novo giro (24576 passos)');
+
+  const histBeforeTest = (await j('GET', '/api/feed/history', undefined, auth)).data?.data?.length || 0;
+  r = await j('POST', `/api/devices/${devAId}/test-portion`, { portion_steps: 100 }, auth);
+  ok(r.status === 400, 'teste com passos fora da faixa -> 400');
+  r = await j('POST', `/api/devices/${devCId}/test-portion`, { portion_steps: 4096 }, auth);
+  ok(r.status === 404, 'teste em dispositivo de outra conta -> 404');
+  r = await j('POST', `/api/devices/${devAId}/test-portion`, { portion_steps: 4096 }, auth);
+  ok(r.data?.success && r.data?.data?.steps === 4096, 'testar 1 porção com override antes de salvar');
+  r = await j('GET', `/api/devices/${DEV_A}/commands`, undefined, { 'X-Device-Secret': secretA });
+  ok(r.data?.command === 'test_motor' && r.data?.steps === 4096, 'ESP32 recebe comando test_motor com 4096 passos');
+  const histAfterTest = (await j('GET', '/api/feed/history', undefined, auth)).data?.data?.length || 0;
+  ok(histAfterTest === histBeforeTest, 'teste de motor não suja o histórico de alimentação');
+
+  r = await j('PUT', `/api/devices/${devAId}/portion`, { turns: 2.5 }, auth);
+  ok(r.data?.success && r.data?.data?.portion_steps === 10240, 'aceita calibração em voltas (2.5 -> 10240 passos)');
+  // Consome o sync pendente
+  await j('GET', `/api/devices/${DEV_A}/commands`, undefined, { 'X-Device-Secret': secretA });
 
   r = await j('POST', `/api/devices/${devAId}/restart`, undefined, auth);
   ok(r.data?.success, 'reiniciar enfileira comando');

@@ -738,10 +738,11 @@ function renderDevicesList() {
         const statusText = isOnline ? 'Online' : 'Offline';
         const statusIcon = isOnline ? 'fa-circle' : 'fa-exclamation-circle';
         const powerSaveEnabled = device.power_save === 1 || device.power_save === true;
+        const portionTurnsText = formatTurnsPtBR(getDevicePortionTurns(device));
 
         return `
         <div class="card device-card ${!isOnline ? 'device-offline' : ''}">
-            <div style="display: flex; justify-content: space-between; align-items: center;">
+            <div class="device-card-layout">
                 <div>
                     <h3 style="margin: 0; display: flex; align-items: center; gap: 10px;">
                         ${esc(device.name)}
@@ -752,6 +753,7 @@ function renderDevicesList() {
                     <p style="margin: 5px 0; color: #666;">
                         ID: ${esc(device.device_id)}
                         ${device.food_level !== undefined ? ` • Ração: ${esc(safeNumber(device.food_level, 0, 100) ?? '?')}%` : ''}
+                        • 1 porção: <strong>${esc(portionTurnsText)}</strong>
                     </p>
                     <p style="margin: 5px 0; color: ${isOnline ? '#666' : '#dc3545'}; font-size: 12px;">
                         ${device.last_seen_ago ? `Visto ${esc(device.last_seen_ago)}` : (device.last_seen ? `Visto: ${esc(new Date(device.last_seen).toLocaleString('pt-BR'))}` : 'Nunca conectado')}
@@ -759,12 +761,15 @@ function renderDevicesList() {
                     </p>
                     ${!isOnline ? '<p style="margin: 5px 0; color: #dc3545; font-size: 12px;"><i class="fas fa-exclamation-triangle"></i> Dispositivo pode estar desligado ou sem conexão</p>' : ''}
                 </div>
-                <div style="display: flex; gap: 10px; align-items: center;">
+                <div class="device-card-actions">
                     <label class="power-save-toggle" title="Modo Economia: ESP32 entra em Deep Sleep entre alimentações">
                         <input type="checkbox" ${powerSaveEnabled ? 'checked' : ''} onchange="togglePowerSave(${device.id}, this.checked)">
                         <span class="toggle-slider"></span>
                         <span class="toggle-label"><i class="fas fa-leaf"></i> Economia</span>
                     </label>
+                    <button class="btn btn-sm btn-outline" data-action="adjust-portion" data-id="${device.id}" title="Ajustar quantas voltas o motor gira em 1 porção">
+                        <i class="fas fa-sliders-h"></i> Porção
+                    </button>
                     <button class="btn btn-sm btn-primary" data-action="edit-device" data-id="${device.id}">
                         <i class="fas fa-edit"></i> Editar
                     </button>
@@ -806,13 +811,59 @@ async function feedPet(petId, deviceId) {
     }
 }
 
-// Dose size to grams/steps mapping
-// 1 volta = 2048 passos (motor 28BYJ-48)
+// Calibração do motor 28BYJ-48 em half-step: 4096 passos = 1 volta completa (360°)
+const MOTOR_STEPS_PER_REV = 4096;
+const DEFAULT_PORTION_STEPS = 6144; // 1,5 voltas (padrão do firmware)
+const MIN_PORTION_TURNS = 0.25;
+const MAX_PORTION_TURNS = 5.0;
+const PORTION_TURNS_STEP = 0.25;
+const MOTOR_STEP_DELAY_MS = 1.2;    // delayMicroseconds(1200) no firmware
+
+// Mapeamento de tamanho de dose para gramas e multiplicador da porção base
 const DOSE_CONFIG = {
-    small: { grams: 50, steps: 2048, voltas: 1, name: 'Pequena' },
-    medium: { grams: 100, steps: 4096, voltas: 2, name: 'Média' },
-    large: { grams: 150, steps: 6144, voltas: 3, name: 'Grande' }
+    small: { grams: 50, multiplier: 1, name: 'Pequena' },
+    medium: { grams: 100, multiplier: 2, name: 'Média' },
+    large: { grams: 150, multiplier: 3, name: 'Grande' }
 };
+
+function getDevicePortionSteps(device) {
+    const raw = Number(device?.portion_steps);
+    if (!Number.isFinite(raw) || raw < MOTOR_STEPS_PER_REV * MIN_PORTION_TURNS) {
+        return DEFAULT_PORTION_STEPS;
+    }
+    return Math.min(MOTOR_STEPS_PER_REV * MAX_PORTION_TURNS, Math.round(raw));
+}
+
+function getDevicePortionTurns(device) {
+    return Number((getDevicePortionSteps(device) / MOTOR_STEPS_PER_REV).toFixed(2));
+}
+
+function formatTurnsPtBR(turns) {
+    const rounded = Number(Number(turns).toFixed(2));
+    const numStr = rounded.toLocaleString('pt-BR', { maximumFractionDigits: 2 });
+    const unit = rounded <= 1 ? 'volta' : 'voltas';
+    return `${numStr} ${unit}`;
+}
+
+function formatMotorSeconds(steps) {
+    const secs = Math.max(1, Math.round((steps * MOTOR_STEP_DELAY_MS) / 1000));
+    return `~${secs}s`;
+}
+
+function updateModalDosePreviews(modalId, device) {
+    const modal = document.getElementById(modalId);
+    if (!modal) return;
+    const baseTurns = getDevicePortionTurns(device);
+    const map = {
+        small: formatTurnsPtBR(baseTurns * 1),
+        medium: formatTurnsPtBR(baseTurns * 2),
+        large: formatTurnsPtBR(baseTurns * 3),
+    };
+    Object.entries(map).forEach(([key, text]) => {
+        const el = modal.querySelector(`[data-dose-preview="${key}"]`);
+        if (el) el.textContent = text;
+    });
+}
 
 // Converter gramas para tamanho de dose
 function getDoseSizeFromAmount(amount) {
@@ -828,6 +879,7 @@ function updateFeedPetInfo() {
 
     if (!petId) {
         infoBox.style.display = 'none';
+        updateModalDosePreviews('feedNowModal', null);
         return;
     }
 
@@ -837,6 +889,7 @@ function updateFeedPetInfo() {
         document.getElementById('feedPetDevice').textContent = device ? device.name : 'N/A';
         document.getElementById('feedPetCompartment').textContent = pet.compartment || '1';
         infoBox.style.display = 'block';
+        updateModalDosePreviews('feedNowModal', device);
     }
 }
 
@@ -847,6 +900,7 @@ function updateSchedulePetInfo() {
 
     if (!petId) {
         infoBox.style.display = 'none';
+        updateModalDosePreviews('addScheduleModal', null);
         return;
     }
 
@@ -856,6 +910,7 @@ function updateSchedulePetInfo() {
         document.getElementById('schedulePetDevice').textContent = device ? device.name : 'N/A';
         document.getElementById('schedulePetCompartment').textContent = pet.compartment || '1';
         infoBox.style.display = 'block';
+        updateModalDosePreviews('addScheduleModal', device);
     }
 }
 
@@ -1192,7 +1247,9 @@ function editSchedule(scheduleId) {
     document.getElementById('editScheduleTime').value =
         `${String(schedule.hour).padStart(2, '0')}:${String(schedule.minute).padStart(2, '0')}`;
 
-    // Seleciona a dose
+    // Seleciona a dose e mostra voltas do dispositivo do pet
+    const scheduleDevice = state.devices.find(d => d.id === schedule.device_id);
+    updateModalDosePreviews('editScheduleModal', scheduleDevice);
     const doseSize = getDoseSizeFromAmount(schedule.amount);
     document.querySelectorAll('input[name="editScheduleDose"]').forEach(radio => {
         radio.checked = (radio.value === doseSize);
@@ -1368,6 +1425,158 @@ async function saveDeviceEdit() {
 }
 
 // ===================================
+// PORTION CALIBRATION (MOTOR TURNS)
+// ===================================
+
+function clampPortionTurns(turns) {
+    const n = Number(turns);
+    if (!Number.isFinite(n)) return DEFAULT_PORTION_STEPS / MOTOR_STEPS_PER_REV;
+    const stepped = Math.round(n / PORTION_TURNS_STEP) * PORTION_TURNS_STEP;
+    return Number(Math.max(MIN_PORTION_TURNS, Math.min(MAX_PORTION_TURNS, stepped)).toFixed(2));
+}
+
+function onPortionSliderInput(rawValue) {
+    const turns = clampPortionTurns(rawValue);
+    const steps = Math.round(turns * MOTOR_STEPS_PER_REV);
+    const slider = document.getElementById('portionTurnsSlider');
+
+    if (slider) {
+        slider.value = String(turns);
+        slider.style.setProperty('--attr-min', slider.min || String(MIN_PORTION_TURNS));
+        slider.style.setProperty('--attr-max', slider.max || String(MAX_PORTION_TURNS));
+        slider.style.setProperty('--control-value', String(turns));
+        slider.setAttribute('aria-valuetext', formatTurnsPtBR(turns));
+    }
+
+    const turnsText = formatTurnsPtBR(turns);
+    const output = document.getElementById('portionTurnsOutput');
+    if (output) output.textContent = turnsText;
+
+    const meta = document.getElementById('portionStepsMeta');
+    if (meta) {
+        meta.textContent = `${formatMotorSeconds(steps)} • ${steps.toLocaleString('pt-BR')} passos`;
+    }
+
+    const previewMap = [
+        ['Small', 1],
+        ['Medium', 2],
+        ['Large', 3],
+    ];
+    previewMap.forEach(([key, mult]) => {
+        const turnsEl = document.getElementById(`portionPreview${key}`);
+        const timeEl = document.getElementById(`portionPreview${key}Time`);
+        if (turnsEl) turnsEl.textContent = formatTurnsPtBR(turns * mult);
+        if (timeEl) timeEl.textContent = formatMotorSeconds(steps * mult);
+    });
+}
+
+function stepPortionSlider(delta) {
+    const slider = document.getElementById('portionTurnsSlider');
+    if (!slider) return;
+    const current = Number(slider.value) || (DEFAULT_PORTION_STEPS / MOTOR_STEPS_PER_REV);
+    onPortionSliderInput(current + delta);
+}
+
+function resetPortionSlider() {
+    onPortionSliderInput(DEFAULT_PORTION_STEPS / MOTOR_STEPS_PER_REV);
+}
+
+function showPortionModal(deviceId) {
+    const device = state.devices.find(d => d.id === deviceId);
+    if (!device) {
+        showToast('Dispositivo não encontrado', 'error');
+        return;
+    }
+
+    const isOnline = device.is_online || device.online;
+    const powerSaveEnabled = device.power_save === 1 || device.power_save === true;
+
+    document.getElementById('portionDeviceId').value = device.id;
+    document.getElementById('portionDeviceName').textContent = device.name || device.device_id;
+    document.getElementById('portionDeviceStatus').textContent = isOnline ? 'Online' : 'Offline';
+
+    const hintEl = document.getElementById('portionDeviceHint');
+    const testBtn = document.getElementById('testPortionBtn');
+
+    if (!isOnline) {
+        hintEl.textContent = 'Dispositivo offline: você pode salvar o novo giro agora e ele será sincronizado assim que reconectar. Para usar o teste imediato, ligue o alimentador.';
+        hintEl.style.display = 'block';
+        testBtn.disabled = true;
+        testBtn.title = 'Dispositivo offline';
+    } else if (powerSaveEnabled) {
+        hintEl.textContent = 'Modo Economia ativo (Deep Sleep): o teste só executa quando o ESP32 acordar. Desative temporariamente o Modo Economia para calibrar em tempo real.';
+        hintEl.style.display = 'block';
+        testBtn.disabled = false;
+        testBtn.title = '';
+    } else {
+        hintEl.style.display = 'none';
+        testBtn.disabled = false;
+        testBtn.title = '';
+    }
+
+    onPortionSliderInput(getDevicePortionTurns(device));
+    showModal('portionModal');
+}
+
+async function testPortionNow() {
+    const deviceId = parseInt(document.getElementById('portionDeviceId').value);
+    const slider = document.getElementById('portionTurnsSlider');
+    const testBtn = document.getElementById('testPortionBtn');
+    if (!deviceId || !slider) return;
+
+    const turns = clampPortionTurns(slider.value);
+    const steps = Math.round(turns * MOTOR_STEPS_PER_REV);
+
+    if (testBtn) testBtn.disabled = true;
+
+    try {
+        const result = await api.testDevicePortion(deviceId, steps);
+        if (result.success) {
+            showToast(`Teste enviado (${formatTurnsPtBR(turns)})! O motor deve girar em até 5s.`, 'success');
+        } else {
+            showToast(result.message || 'Erro ao enviar teste', 'error');
+        }
+    } catch (error) {
+        console.error('Test portion error:', error);
+        showToast(error.message || 'Erro ao testar porção', 'error');
+    } finally {
+        setTimeout(() => {
+            const device = state.devices.find(d => d.id === deviceId);
+            const isOnline = device && (device.is_online || device.online);
+            if (testBtn && isOnline) testBtn.disabled = false;
+        }, 3000);
+    }
+}
+
+async function savePortionSetting() {
+    const deviceId = parseInt(document.getElementById('portionDeviceId').value);
+    const slider = document.getElementById('portionTurnsSlider');
+    if (!deviceId || !slider) return;
+
+    const turns = clampPortionTurns(slider.value);
+    const steps = Math.round(turns * MOTOR_STEPS_PER_REV);
+
+    try {
+        const result = await api.updateDevicePortion(deviceId, steps);
+        if (result.success) {
+            const device = state.devices.find(d => d.id === deviceId);
+            if (device) {
+                device.portion_steps = result.data?.portion_steps ?? steps;
+                device.portion_turns = result.data?.portion_turns ?? turns;
+            }
+            renderDevicesList();
+            showToast(`1 porção salva: ${formatTurnsPtBR(turns)}! Sincronizando com o ESP32...`, 'success');
+            closeAllModals();
+        } else {
+            showToast(result.message || 'Erro ao salvar porção', 'error');
+        }
+    } catch (error) {
+        console.error('Save portion error:', error);
+        showToast(error.message || 'Erro ao salvar porção', 'error');
+    }
+}
+
+// ===================================
 // UI HELPERS
 // ===================================
 
@@ -1456,6 +1665,7 @@ function showFeedNowModal() {
     document.getElementById('feedPetSelect').value = '';
     document.getElementById('feedPetInfo').style.display = 'none';
     document.querySelector('input[name="feedDose"][value="small"]').checked = true;
+    updateModalDosePreviews('feedNowModal', null);
 
     document.getElementById('modalOverlay').classList.add('active');
     document.getElementById('feedNowModal').classList.add('active');
@@ -1487,6 +1697,7 @@ function showAddScheduleModal() {
     // Reset dose to medium
     const mediumDose = document.querySelector('input[name="scheduleDose"][value="medium"]');
     if (mediumDose) mediumDose.checked = true;
+    updateModalDosePreviews('addScheduleModal', null);
 
     // Reset all days to checked
     ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].forEach(day => {
@@ -1600,6 +1811,10 @@ document.addEventListener('click', (ev) => {
         case 'delete-pet': {
             const pet = state.pets.find((p) => p.id === id);
             if (pet) deletePet(pet.id, pet.name);
+            break;
+        }
+        case 'adjust-portion': {
+            showPortionModal(id);
             break;
         }
         case 'edit-device': {

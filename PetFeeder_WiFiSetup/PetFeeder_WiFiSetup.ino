@@ -62,10 +62,12 @@ String serverUrl = "https://telegram-petfeeder.pbzgje.easypanel.host";
 #define SYNC_INTERVAL_HOURS 6            // Sync a cada 6h
 #define STATUS_INTERVAL_MS 300000        // Status a cada 5min
 
-// Motor (valores triplicados)
-const int DOSE_SMALL = 6144;     // 2048 * 3
-const int DOSE_MEDIUM = 12288;   // 4096 * 3
-const int DOSE_LARGE = 18432;    // 6144 * 3
+// Motor 28BYJ-48 em half-step (8 passos/ciclo): 4096 passos = 1 volta completa (360 graus)
+#define STEPS_PER_REV 4096
+#define DEFAULT_PORTION_STEPS 6144   // 1,5 voltas (padrao original)
+#define MIN_PORTION_STEPS 1024       // 0,25 volta
+#define MAX_PORTION_STEPS 20480      // 5 voltas
+#define MAX_SINGLE_DISPENSE_STEPS (MAX_PORTION_STEPS * 3)
 
 const int stepSequence[8][4] = {
   {1, 0, 0, 0}, {1, 1, 0, 0}, {0, 1, 0, 0}, {0, 1, 1, 0},
@@ -91,6 +93,7 @@ bool waitingForSchedules = false;  // Aguardando config de horarios
 bool powerSaveEnabled = false;     // Modo economia DESATIVADO por padrao (fica acordado)
 bool activeMode = false;           // Modo ativo (polling continuo)
 int currentStep = 0;
+int portionSteps = DEFAULT_PORTION_STEPS;  // Passos de 1 porcao (P=1x, M=2x, G=3x), salvo na NVS
 
 // Contadores RTC (sobrevivem ao Deep Sleep)
 RTC_DATA_ATTR int bootCount = 0;
@@ -161,6 +164,8 @@ void sendStatus();
 void registerDevice();
 void checkCommands();
 void sendFeedingLog(int doseSize, const char* petName = nullptr, const char* trigger = "scheduled");
+int clampPortionSteps(int steps);
+void rotateMotorSteps(int steps);
 void dispense(int doseSize);
 float readFoodLevel();
 void handleRoot();
@@ -255,15 +260,18 @@ void stopMotor() {
   digitalWrite(LED_PIN, LOW);
 }
 
-void dispense(int doseSize) {
-  int steps;
-  switch (doseSize) {
-    case 1: steps = DOSE_SMALL; break;
-    case 3: steps = DOSE_LARGE; break;
-    default: steps = DOSE_MEDIUM; break;
-  }
+int clampPortionSteps(int steps) {
+  if (steps < MIN_PORTION_STEPS) return MIN_PORTION_STEPS;
+  if (steps > MAX_PORTION_STEPS) return MAX_PORTION_STEPS;
+  return steps;
+}
 
-  Serial.printf("[MOTOR] Dispensando %d passos...\n", steps);
+void rotateMotorSteps(int steps) {
+  if (steps < 1) return;
+  if (steps > MAX_SINGLE_DISPENSE_STEPS) steps = MAX_SINGLE_DISPENSE_STEPS;
+
+  Serial.printf("[MOTOR] Girando %d passos (%.2f voltas)...\n",
+                steps, (float)steps / STEPS_PER_REV);
   digitalWrite(LED_PIN, HIGH);
 
   for (int i = 0; i < steps; i++) {
@@ -273,11 +281,26 @@ void dispense(int doseSize) {
             stepSequence[currentStep][3]);
     currentStep = (currentStep + 1) % 8;
     delayMicroseconds(1200);
+    // Cede CPU periodicamente para manter WiFi/WDT estaveis em giros longos
+    if ((i & 0xFF) == 0) {
+      yield();
+    }
   }
 
   stopMotor();
-  Serial.println("[OK] Alimentacao concluida!");
+  Serial.println("[OK] Movimento do motor concluido!");
   delay(500);
+}
+
+void dispense(int doseSize) {
+  int multiplier = (doseSize == 1) ? 1 : (doseSize == 3) ? 3 : 2;
+  int baseSteps = clampPortionSteps(portionSteps);
+  int steps = baseSteps * multiplier;
+
+  Serial.printf("[MOTOR] Dispensando dose %d (%dx %d = %d passos)...\n",
+                doseSize, multiplier, baseSteps, steps);
+  rotateMotorSteps(steps);
+  Serial.println("[OK] Alimentacao concluida!");
 }
 
 // ==================== SENSOR HC-SR04 MELHORADO ====================
@@ -447,6 +470,7 @@ void loadConfig() {
   deviceSecret = preferences.getString("dsecret", "");
   scheduleCount = preferences.getInt("schedCount", 0);
   powerSaveEnabled = preferences.getBool("powerSave", false);  // Carrega config de economia
+  portionSteps = clampPortionSteps(preferences.getInt("portionSteps", DEFAULT_PORTION_STEPS));
 
   // Carrega horarios da flash
   for (int i = 0; i < scheduleCount && i < 40; i++) {
@@ -475,6 +499,8 @@ void loadConfig() {
   Serial.printf("  Device: %s\n", deviceId.c_str());
   Serial.printf("  Horarios: %d\n", scheduleCount);
   Serial.printf("  Economia: %s\n", powerSaveEnabled ? "ON (Deep Sleep)" : "OFF (Polling)");
+  Serial.printf("  Porcao base: %d passos (%.2f voltas)\n",
+                portionSteps, (float)portionSteps / STEPS_PER_REV);
   Serial.printf("  Pendentes: %d alimentacoes offline\n", pendingFeedCount);
 }
 
@@ -493,6 +519,7 @@ void saveConfig(String ssid, String password, String email) {
 void saveSchedulesToFlash() {
   preferences.putInt("schedCount", scheduleCount);
   preferences.putBool("powerSave", powerSaveEnabled);  // Salva config de economia
+  preferences.putInt("portionSteps", clampPortionSteps(portionSteps));
   for (int i = 0; i < scheduleCount && i < 40; i++) {
     String key = "s" + String(i);
     preferences.putInt((key + "h").c_str(), schedules[i].hour);
@@ -503,8 +530,8 @@ void saveSchedulesToFlash() {
     preferences.putUShort((key + "i").c_str(), schedules[i].id);       // ID (chave da trava)
     preferences.putString((key + "p").c_str(), schedules[i].petName);  // Salva nome do pet
   }
-  Serial.printf("[CONFIG] %d horarios salvos na flash (powerSave=%s)\n",
-                scheduleCount, powerSaveEnabled ? "ON" : "OFF");
+  Serial.printf("[CONFIG] %d horarios salvos na flash (powerSave=%s, portionSteps=%d)\n",
+                scheduleCount, powerSaveEnabled ? "ON" : "OFF", portionSteps);
 }
 
 void clearConfig() {
@@ -514,6 +541,7 @@ void clearConfig() {
   userEmail = "";
   deviceSecret = "";
   scheduleCount = 0;
+  portionSteps = DEFAULT_PORTION_STEPS;
   deviceRegistered = false;
   pendingFeedCount = 0;
   Serial.println("[CONFIG] Limpo!");
@@ -775,6 +803,7 @@ void sendStatus() {
   doc["boot_count"] = bootCount;
   doc["mode"] = getCurrentMode();
   doc["power_save_enabled"] = powerSaveEnabled;
+  doc["portion_steps"] = portionSteps;
 
   String json;
   serializeJson(doc, json);
@@ -873,6 +902,19 @@ bool fetchSchedules() {
         Serial.println("[AVISO] Servidor nao enviou power_save, mantendo default: ATIVADO");
       }
 
+      // Ler configuracao de tamanho da porcao (passos de 1 porcao)
+      if (doc.containsKey("portion_steps")) {
+        int receivedSteps = doc["portion_steps"].as<int>();
+        if (receivedSteps >= MIN_PORTION_STEPS && receivedSteps <= MAX_PORTION_STEPS) {
+          portionSteps = receivedSteps;
+          Serial.printf("[CONFIG] portion_steps recebido do servidor: %d (%.2f voltas)\n",
+                        portionSteps, (float)portionSteps / STEPS_PER_REV);
+        } else {
+          Serial.printf("[AVISO] portion_steps fora da faixa (%d), mantendo %d\n",
+                        receivedSteps, portionSteps);
+        }
+      }
+
       for (JsonObject item : data) {
         if (scheduleCount >= 40) break;
 
@@ -959,10 +1001,28 @@ void checkCommands() {
       if (cmd == "feed") {
         String size = doc["size"] | "medium";
         int doseSize = size == "small" ? 1 : size == "large" ? 3 : 2;
-        Serial.printf("[COMANDO] Alimentar remoto: %s\n", size.c_str());
-        dispense(doseSize);
+        if (doc.containsKey("steps")) {
+          int customSteps = doc["steps"].as<int>();
+          if (customSteps >= MIN_PORTION_STEPS && customSteps <= MAX_SINGLE_DISPENSE_STEPS) {
+            Serial.printf("[COMANDO] Alimentar remoto: %s (%d passos)\n", size.c_str(), customSteps);
+            rotateMotorSteps(customSteps);
+          } else {
+            Serial.printf("[COMANDO] Alimentar remoto: %s (steps fora da faixa, usando porcao salva)\n", size.c_str());
+            dispense(doseSize);
+          }
+        } else {
+          Serial.printf("[COMANDO] Alimentar remoto: %s\n", size.c_str());
+          dispense(doseSize);
+        }
         // NAO chama sendFeedingLog() - o backend ja registrou no /api/feed/now
         // Isso evita duplicar entradas no historico
+        sendStatus();
+      } else if (cmd == "test_motor") {
+        int testSteps = clampPortionSteps(doc["steps"] | portionSteps);
+        Serial.printf("[COMANDO] Teste de 1 porcao: %d passos (%.2f voltas)\n",
+                      testSteps, (float)testSteps / STEPS_PER_REV);
+        rotateMotorSteps(testSteps);
+        // Teste de calibracao NAO entra no historico de alimentacao
         sendStatus();
       } else if (cmd == "sync") {
         Serial.println("[COMANDO] Sync");
@@ -1452,6 +1512,7 @@ void handleLocalStatus() {
   doc["food_level"] = (int)readFoodLevel();
   doc["schedules"] = scheduleCount;
   doc["waiting_config"] = waitingForSchedules;
+  doc["portion_steps"] = portionSteps;
 
   String json;
   serializeJson(doc, json);
@@ -1896,7 +1957,23 @@ void loop() {
       lastBlink = millis();
     }
 
-    // Polling periodico
+    // Polling rapido de comandos (5s) para calibracao/teste mesmo antes de cadastrar horarios
+    static unsigned long lastWaitingCmdPoll = 0;
+    if (millis() - lastWaitingCmdPoll > COMMAND_POLL_INTERVAL_MS) {
+      lastWaitingCmdPoll = millis();
+      checkCommands();
+      if (scheduleCount > 0) {
+        waitingForSchedules = false;
+        if (powerSaveEnabled) {
+          scheduleNextWakeup();
+        } else {
+          startActiveMode();
+        }
+        return;
+      }
+    }
+
+    // Polling periodico de horarios e status (30s)
     if (millis() - lastPollTime > POLL_INTERVAL_MS) {
       lastPollTime = millis();
       Serial.println("\n[POLL] Verificando horarios...");
@@ -1917,7 +1994,6 @@ void loop() {
       }
 
       sendStatus();
-      checkCommands();
       if (pendingFeedCount > 0) sendPendingFeeds();
     }
     return;

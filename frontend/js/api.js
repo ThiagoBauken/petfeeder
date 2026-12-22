@@ -191,6 +191,18 @@ class APIClient {
     return this.request('PUT', `/devices/${deviceId}/power-save`, { enabled });
   }
 
+  async updateDevicePortion(deviceId, portionSteps) {
+    return this.request('PUT', `/devices/${deviceId}/portion`, {
+      portion_steps: portionSteps,
+    });
+  }
+
+  async testDevicePortion(deviceId, portionSteps) {
+    return this.request('POST', `/devices/${deviceId}/test-portion`, {
+      portion_steps: portionSteps,
+    });
+  }
+
   // ====================
   // PETS ENDPOINTS
   // ====================

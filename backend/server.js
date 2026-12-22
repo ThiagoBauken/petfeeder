@@ -49,6 +49,51 @@ const JWT_REFRESH_SECRET = loadSecret('JWT_REFRESH_SECRET');
 const ALLOWED_ORIGINS = (process.env.CORS_ORIGINS || '')
   .split(',').map((s) => s.trim()).filter(Boolean);
 
+// Calibração do motor 28BYJ-48 em half-step (8 passos/ciclo):
+// 4096 passos = 1 volta completa (360°). 1 porção = Pequena (1x), Média (2x), Grande (3x).
+const STEPS_PER_REV = 4096;
+const DEFAULT_PORTION_STEPS = 6144; // 1,5 voltas (padrão original do firmware)
+const MIN_PORTION_STEPS = 1024;     // 0,25 volta
+const MAX_PORTION_STEPS = 20480;    // 5 voltas (Grande = 3x = 61440 passos)
+
+function clampPortionSteps(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return DEFAULT_PORTION_STEPS;
+  return Math.max(MIN_PORTION_STEPS, Math.min(MAX_PORTION_STEPS, Math.round(n)));
+}
+
+function formatPortionTurns(steps) {
+  return Number((clampPortionSteps(steps) / STEPS_PER_REV).toFixed(2));
+}
+
+// Valida entrada de calibração vinda do app (aceita portion_steps inteiro ou turns em voltas).
+// Retorna o número de passos válido em [MIN_PORTION_STEPS, MAX_PORTION_STEPS] ou null.
+function parsePortionStepsInput(body) {
+  if (!body || typeof body !== 'object') return null;
+  if (body.portion_steps !== undefined && body.portion_steps !== null && body.portion_steps !== '') {
+    const n = Number(body.portion_steps);
+    if (!Number.isInteger(n) || n < MIN_PORTION_STEPS || n > MAX_PORTION_STEPS) return null;
+    return n;
+  }
+  if (body.turns !== undefined && body.turns !== null && body.turns !== '') {
+    const t = Number(body.turns);
+    if (!Number.isFinite(t)) return null;
+    const steps = Math.round(t * STEPS_PER_REV);
+    if (steps < MIN_PORTION_STEPS || steps > MAX_PORTION_STEPS) return null;
+    return steps;
+  }
+  return null;
+}
+
+function enqueueDeviceCommand(espDeviceId, cmd) {
+  const commands = deviceCommands.get(espDeviceId) || [];
+  if (cmd.command === 'sync' && commands.some((c) => c.command === 'sync')) {
+    return;
+  }
+  commands.push(cmd);
+  deviceCommands.set(espDeviceId, commands);
+}
+
 // ========================================
 // BANCO DE DADOS SQLite
 // ========================================
@@ -90,6 +135,7 @@ db.serialize(() => {
       ip_address TEXT,
       rssi INTEGER,
       power_save INTEGER DEFAULT 0,
+      portion_steps INTEGER DEFAULT 6144,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (user_id) REFERENCES users(id)
     )
@@ -100,6 +146,9 @@ db.serialize(() => {
     // Ignora erro se coluna já existe
   });
 
+  // Calibração do giro do motor para 1 porção (passos em half-step)
+  db.run(`ALTER TABLE devices ADD COLUMN portion_steps INTEGER DEFAULT ${DEFAULT_PORTION_STEPS}`, () => {});
+
   // Adicionar colunas de configuração do sensor
   db.run(`ALTER TABLE devices ADD COLUMN sensor_dist_full INTEGER DEFAULT 3`, () => {});
   db.run(`ALTER TABLE devices ADD COLUMN sensor_dist_empty INTEGER DEFAULT 30`, () => {});
@@ -109,6 +158,7 @@ db.serialize(() => {
 
   // Garantir que dispositivos existentes tenham valores padrão
   db.run(`UPDATE devices SET power_save = 0 WHERE power_save IS NULL`);
+  db.run(`UPDATE devices SET portion_steps = ${DEFAULT_PORTION_STEPS} WHERE portion_steps IS NULL`);
   db.run(`UPDATE devices SET sensor_dist_full = 3 WHERE sensor_dist_full IS NULL`);
   db.run(`UPDATE devices SET sensor_dist_empty = 30 WHERE sensor_dist_empty IS NULL`);
 
@@ -643,8 +693,11 @@ app.get('/api/devices', authMiddleware, (req, res) => {
           db.run('UPDATE devices SET status = ? WHERE id = ?', ['offline', device.id]);
         }
 
+        const portionSteps = clampPortionSteps(device.portion_steps);
         return {
           ...device,
+          portion_steps: portionSteps,
+          portion_turns: formatPortionTurns(portionSteps),
           is_online: isOnline,
           status: isOnline ? 'online' : 'offline',
           last_seen_ago: lastSeen ? formatTimeAgo(now - lastSeen) : null
@@ -700,6 +753,8 @@ app.post('/api/devices/link', authMiddleware, (req, res) => {
           device_id: deviceId,
           name: deviceName,
           status: 'offline',
+          portion_steps: DEFAULT_PORTION_STEPS,
+          portion_turns: formatPortionTurns(DEFAULT_PORTION_STEPS),
           device_secret: secret
         }
       });
@@ -849,6 +904,101 @@ app.put('/api/devices/:id/power-save', authMiddleware, (req, res) => {
         success: true,
         message: `Modo economia ${enabled ? 'ativado' : 'desativado'}`,
         power_save: enabled
+      });
+    }
+  );
+});
+
+// Ajustar tamanho de 1 porção (giro do motor em passos/voltas)
+app.put('/api/devices/:id/portion', authMiddleware, (req, res) => {
+  const deviceId = req.params.id;
+  const steps = parsePortionStepsInput(req.body);
+
+  if (steps === null) {
+    return res.status(400).json({
+      success: false,
+      message: `Tamanho da porção inválido (use entre ${MIN_PORTION_STEPS / STEPS_PER_REV} e ${MAX_PORTION_STEPS / STEPS_PER_REV} voltas / ${MIN_PORTION_STEPS}-${MAX_PORTION_STEPS} passos)`
+    });
+  }
+
+  db.get(
+    'SELECT id, device_id FROM devices WHERE id = ? AND user_id = ?',
+    [deviceId, req.userId],
+    (err, device) => {
+      if (err) {
+        return res.status(500).json({ success: false, message: 'Erro ao buscar dispositivo' });
+      }
+      if (!device) {
+        return res.status(404).json({ success: false, message: 'Dispositivo não encontrado' });
+      }
+
+      db.run(
+        'UPDATE devices SET portion_steps = ? WHERE id = ? AND user_id = ?',
+        [steps, deviceId, req.userId],
+        (errUpd) => {
+          if (errUpd) {
+            return res.status(500).json({ success: false, message: 'Erro ao atualizar tamanho da porção' });
+          }
+
+          enqueueDeviceCommand(device.device_id, { command: 'sync' });
+          const turns = formatPortionTurns(steps);
+          console.log(`⚙️ Porção de ${device.device_id} atualizada: ${steps} passos (${turns} voltas)`);
+
+          res.json({
+            success: true,
+            message: `1 porção ajustada para ${turns} volta(s) (${steps} passos)`,
+            data: {
+              portion_steps: steps,
+              portion_turns: turns
+            }
+          });
+        }
+      );
+    }
+  );
+});
+
+// Testar giro de 1 porção no motor sem registrar no histórico de alimentação
+app.post('/api/devices/:id/test-portion', authMiddleware, (req, res) => {
+  const deviceId = req.params.id;
+  const body = req.body || {};
+  const hasOverride = body.portion_steps !== undefined || body.turns !== undefined;
+  const requestedSteps = hasOverride ? parsePortionStepsInput(body) : undefined;
+
+  if (hasOverride && requestedSteps === null) {
+    return res.status(400).json({
+      success: false,
+      message: `Valor de teste inválido (use entre ${MIN_PORTION_STEPS / STEPS_PER_REV} e ${MAX_PORTION_STEPS / STEPS_PER_REV} voltas)`
+    });
+  }
+
+  db.get(
+    'SELECT id, device_id, portion_steps FROM devices WHERE id = ? AND user_id = ?',
+    [deviceId, req.userId],
+    (err, device) => {
+      if (err) {
+        return res.status(500).json({ success: false, message: 'Erro ao buscar dispositivo' });
+      }
+      if (!device) {
+        return res.status(404).json({ success: false, message: 'Dispositivo não encontrado' });
+      }
+
+      const steps = requestedSteps ?? clampPortionSteps(device.portion_steps);
+      const turns = formatPortionTurns(steps);
+
+      enqueueDeviceCommand(device.device_id, {
+        command: 'test_motor',
+        steps
+      });
+      console.log(`🧪 Teste de motor enfileirado para ${device.device_id}: ${steps} passos (${turns} voltas)`);
+
+      res.json({
+        success: true,
+        message: `Teste de 1 porção (${turns} volta(s)) enviado ao dispositivo!`,
+        data: {
+          steps,
+          turns
+        }
       });
     }
   );
@@ -1024,9 +1174,9 @@ app.post('/api/feed/now', authMiddleware, (req, res) => {
     return res.status(400).json({ error: 'Dados incompletos' });
   }
 
-  // Verificar se pet pertence ao usuário e buscar device_id string
+  // Verificar se pet pertence ao usuário e buscar device_id string e calibração
   db.get(
-    `SELECT p.*, d.device_id as esp_device_id, d.id as device_db_id
+    `SELECT p.*, d.device_id as esp_device_id, d.id as device_db_id, d.portion_steps
      FROM pets p
      JOIN devices d ON p.device_id = d.id
      WHERE p.id = ? AND p.user_id = ?`,
@@ -1036,24 +1186,26 @@ app.post('/api/feed/now', authMiddleware, (req, res) => {
         return res.status(404).json({ error: 'Pet não encontrado' });
       }
 
-      // Converter amount para size
+      // Converter amount para size e passos calibrados do dispositivo
       let size = 'medium';
-      if (amount <= 50) size = 'small';
-      else if (amount <= 100) size = 'medium';
-      else size = 'large';
+      let multiplier = 2;
+      if (amount <= 50) { size = 'small'; multiplier = 1; }
+      else if (amount <= 100) { size = 'medium'; multiplier = 2; }
+      else { size = 'large'; multiplier = 3; }
+
+      const steps = clampPortionSteps(pet.portion_steps) * multiplier;
 
       // Usar o device_id string (ex: PF_2FCC9C) para o ESP32
       const espDeviceId = pet.esp_device_id;
 
       // Adicionar comando à fila para o ESP32 buscar
-      const commands = deviceCommands.get(espDeviceId) || [];
-      commands.push({
+      enqueueDeviceCommand(espDeviceId, {
         command: 'feed',
-        size: size
+        size: size,
+        steps: steps
       });
-      deviceCommands.set(espDeviceId, commands);
 
-      console.log(`📤 Comando de alimentação enfileirado para ${espDeviceId}: ${size} (${amount}g)`);
+      console.log(`📤 Comando de alimentação enfileirado para ${espDeviceId}: ${size} (${amount}g / ${steps} passos)`);
 
       // Registrar alimentação (usando o ID do banco para a FK)
       db.run(
@@ -1464,6 +1616,9 @@ app.post('/api/devices/:deviceId/status', deviceAuth((r) => r.params.deviceId), 
   };
   const food_level = clamp(raw.food_level, 0, 100);
   const rssi = clamp(raw.rssi, -120, 0);
+  const reported_portion_steps = raw.portion_steps !== undefined
+    ? clamp(raw.portion_steps, MIN_PORTION_STEPS, MAX_PORTION_STEPS)
+    : null;
   const ip = (typeof raw.ip === 'string' && /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(raw.ip)) ? raw.ip : null;
   const mode = (typeof raw.mode === 'string' && /^[a-z_]{1,20}$/.test(raw.mode)) ? raw.mode : 'unknown';
 
@@ -1480,6 +1635,7 @@ app.post('/api/devices/:deviceId/status', deviceAuth((r) => r.params.deviceId), 
   console.log(`   Nível: ${food_level}%`);
   console.log(`   Modo: ${modeNames[mode] || mode}`);
   console.log(`   Economia: ${power_save_enabled ? 'ON' : 'OFF'}`);
+  if (reported_portion_steps) console.log(`   Porção (ESP32): ${reported_portion_steps} passos`);
   console.log(`   IP: ${ip}`);
 
   // Atualizar status em memória
@@ -1492,6 +1648,7 @@ app.post('/api/devices/:deviceId/status', deviceAuth((r) => r.params.deviceId), 
     mode,
     power_save_enabled,
     schedules_count,
+    portion_steps: reported_portion_steps,
     lastSeen: now
   });
 
@@ -1679,14 +1836,16 @@ app.post('/api/devices/:deviceId/feed', authMiddleware, (req, res) => {
       }
 
       // Adicionar comando à fila
-      const commands = deviceCommands.get(deviceId) || [];
-      commands.push({
+      const normalizedSize = size === 'small' ? 'small' : size === 'large' ? 'large' : 'medium';
+      const multiplier = normalizedSize === 'small' ? 1 : normalizedSize === 'large' ? 3 : 2;
+      const steps = clampPortionSteps(device.portion_steps) * multiplier;
+      enqueueDeviceCommand(deviceId, {
         command: 'feed',
-        size: size || 'medium'
+        size: normalizedSize,
+        steps: steps
       });
-      deviceCommands.set(deviceId, commands);
 
-      console.log(`📥 Comando de alimentação enfileirado para ${deviceId}: ${size}`);
+      console.log(`📥 Comando de alimentação enfileirado para ${deviceId}: ${normalizedSize} (${steps} passos)`);
 
       res.json({
         success: true,
@@ -1754,8 +1913,8 @@ app.get('/api/devices/:deviceId/schedules', deviceAuth((r) => r.params.deviceId)
 
   console.log(`📅 ESP32 ${deviceId} buscando horários...`);
 
-  // Buscar dispositivo (incluindo power_save)
-  db.get('SELECT id, user_id, power_save FROM devices WHERE device_id = ?', [deviceId], (err, device) => {
+  // Buscar dispositivo (incluindo power_save e portion_steps)
+  db.get('SELECT id, user_id, power_save, portion_steps FROM devices WHERE device_id = ?', [deviceId], (err, device) => {
     // NUNCA responder 200 com lista vazia em caso de erro: o firmware trata
     // "success + data vazio" como "o usuário não tem horários" e APAGA os
     // horários gravados na flash. Erro tem que ser erro.
@@ -1831,15 +1990,17 @@ app.get('/api/devices/:deviceId/schedules', deviceAuth((r) => r.params.deviceId)
         });
 
         const powerSaveValue = device.power_save === 1;
+        const portionSteps = clampPortionSteps(device.portion_steps);
         console.log(`   Enviando ${formatted.length} horários (ordenados por hora:minuto):`);
         formatted.forEach((s, i) => {
           console.log(`     [${i}] ${String(s.hour).padStart(2,'0')}:${String(s.minute).padStart(2,'0')} ${s.pet} ${s.size}`);
         });
-        console.log(`   power_save: ${powerSaveValue}`);
+        console.log(`   power_save: ${powerSaveValue}, portion_steps: ${portionSteps}`);
         res.json({
           success: true,
           data: formatted,
-          power_save: powerSaveValue
+          power_save: powerSaveValue,
+          portion_steps: portionSteps
         });
       }
     );
