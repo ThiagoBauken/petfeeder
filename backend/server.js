@@ -185,10 +185,17 @@ db.serialize(() => {
       motor_step_delay_us INTEGER DEFAULT 1200,
       sensor_dist_full INTEGER DEFAULT 3,
       sensor_dist_empty INTEGER DEFAULT 30,
+      tank_capacity_grams INTEGER DEFAULT 1500,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (user_id) REFERENCES users(id)
     )
   `);
+
+  // Colunas de alertas externos por usuário (Webhook / Telegram)
+  db.run(`ALTER TABLE users ADD COLUMN alert_webhook_url TEXT`, () => {});
+  db.run(`ALTER TABLE users ADD COLUMN alert_telegram_bot_token TEXT`, () => {});
+  db.run(`ALTER TABLE users ADD COLUMN alert_telegram_chat_id TEXT`, () => {});
+  db.run(`ALTER TABLE users ADD COLUMN alert_low_food_threshold INTEGER DEFAULT 20`, () => {});
 
   // Adicionar coluna power_save se não existir (migração)
   db.run(`ALTER TABLE devices ADD COLUMN power_save INTEGER DEFAULT 0`, (err) => {
@@ -201,9 +208,10 @@ db.serialize(() => {
   db.run(`ALTER TABLE devices ADD COLUMN motor_reverse INTEGER DEFAULT 0`, () => {});
   db.run(`ALTER TABLE devices ADD COLUMN motor_step_delay_us INTEGER DEFAULT ${DEFAULT_MOTOR_DELAY_US}`, () => {});
 
-  // Adicionar colunas de configuração do sensor
+  // Adicionar colunas de configuração do sensor e capacidade do reservatório
   db.run(`ALTER TABLE devices ADD COLUMN sensor_dist_full INTEGER DEFAULT 3`, () => {});
   db.run(`ALTER TABLE devices ADD COLUMN sensor_dist_empty INTEGER DEFAULT 30`, () => {});
+  db.run(`ALTER TABLE devices ADD COLUMN tank_capacity_grams INTEGER DEFAULT 1500`, () => {});
 
   // Segredo por dispositivo (autentica as rotas HTTP do ESP32)
   db.run(`ALTER TABLE devices ADD COLUMN device_secret TEXT`, () => {});
@@ -216,6 +224,7 @@ db.serialize(() => {
   db.run(`UPDATE devices SET motor_step_delay_us = ${DEFAULT_MOTOR_DELAY_US} WHERE motor_step_delay_us IS NULL`);
   db.run(`UPDATE devices SET sensor_dist_full = 3 WHERE sensor_dist_full IS NULL`);
   db.run(`UPDATE devices SET sensor_dist_empty = 30 WHERE sensor_dist_empty IS NULL`);
+  db.run(`UPDATE devices SET tank_capacity_grams = 1500 WHERE tank_capacity_grams IS NULL`);
 
   // Pets
   db.run(`
@@ -753,6 +762,7 @@ app.get('/api/devices', authMiddleware, (req, res) => {
         const motorDelayUs = clampMotorDelayUs(device.motor_step_delay_us);
         const sensorDist = normalizeSensorDistances(device.sensor_dist_full, device.sensor_dist_empty);
         const liveStatus = deviceStatus.get(device.device_id);
+        const tankCapacityG = Math.max(200, Math.min(10000, Math.round(Number(device.tank_capacity_grams) || 1500)));
         return {
           ...device,
           portion_steps: portionSteps,
@@ -762,6 +772,7 @@ app.get('/api/devices', authMiddleware, (req, res) => {
           motor_step_delay_us: motorDelayUs,
           sensor_dist_full: sensorDist.sensor_dist_full,
           sensor_dist_empty: sensorDist.sensor_dist_empty,
+          tank_capacity_grams: tankCapacityG,
           distance_cm: liveStatus?.distance_cm ?? null,
           is_online: isOnline,
           status: isOnline ? 'online' : 'offline',
@@ -1205,13 +1216,15 @@ app.post('/api/devices/:id/unjam', authMiddleware, (req, res) => {
   );
 });
 
-// Calibrar distâncias do sensor HC-SR04 (reservatório cheio e vazio em cm)
+// Calibrar distâncias do sensor HC-SR04 (reservatório cheio e vazio em cm) e capacidade em gramas
 app.put('/api/devices/:id/sensor', authMiddleware, (req, res) => {
   const deviceId = req.params.id;
-  const { sensor_dist_full, sensor_dist_empty } = req.body || {};
+  const { sensor_dist_full, sensor_dist_empty, tank_capacity_grams } = req.body || {};
 
   const full = Number(sensor_dist_full);
   const empty = Number(sensor_dist_empty);
+  const hasCapacity = tank_capacity_grams !== undefined && tank_capacity_grams !== null && tank_capacity_grams !== '';
+  const capacity = hasCapacity ? Number(tank_capacity_grams) : null;
 
   if (!Number.isInteger(full) || !Number.isInteger(empty)) {
     return res.status(400).json({ success: false, message: 'Informe valores inteiros em cm para Cheio e Vazio' });
@@ -1228,9 +1241,15 @@ app.put('/api/devices/:id/sensor', authMiddleware, (req, res) => {
       message: 'A distância de reservatório VAZIO deve ser pelo menos 3 cm maior que a de CHEIO'
     });
   }
+  if (capacity !== null && (!Number.isInteger(capacity) || capacity < 200 || capacity > 10000)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Capacidade do reservatório deve ser um número inteiro entre 200 e 10000 g'
+    });
+  }
 
   db.get(
-    'SELECT id, device_id FROM devices WHERE id = ? AND user_id = ?',
+    'SELECT id, device_id, tank_capacity_grams FROM devices WHERE id = ? AND user_id = ?',
     [deviceId, req.userId],
     (err, device) => {
       if (err) {
@@ -1240,9 +1259,11 @@ app.put('/api/devices/:id/sensor', authMiddleware, (req, res) => {
         return res.status(404).json({ success: false, message: 'Dispositivo não encontrado' });
       }
 
+      const nextCapacity = capacity ?? (Number(device.tank_capacity_grams) || 1500);
+
       db.run(
-        'UPDATE devices SET sensor_dist_full = ?, sensor_dist_empty = ? WHERE id = ? AND user_id = ?',
-        [full, empty, deviceId, req.userId],
+        'UPDATE devices SET sensor_dist_full = ?, sensor_dist_empty = ?, tank_capacity_grams = ? WHERE id = ? AND user_id = ?',
+        [full, empty, nextCapacity, deviceId, req.userId],
         (errUpd) => {
           if (errUpd) {
             return res.status(500).json({ success: false, message: 'Erro ao salvar calibração do sensor' });
@@ -1250,12 +1271,12 @@ app.put('/api/devices/:id/sensor', authMiddleware, (req, res) => {
 
           enqueueDeviceCommand(device.device_id, { command: 'sync' });
           enqueueDeviceCommand(device.device_id, { command: 'check_level' });
-          console.log(`📏 Sensor de ${device.device_id} calibrado: cheio=${full}cm, vazio=${empty}cm`);
+          console.log(`📏 Sensor de ${device.device_id} calibrado: cheio=${full}cm, vazio=${empty}cm, cap=${nextCapacity}g`);
 
           res.json({
             success: true,
-            message: `Sensor calibrado (cheio: ${full} cm, vazio: ${empty} cm)`,
-            data: { sensor_dist_full: full, sensor_dist_empty: empty }
+            message: `Sensor calibrado (cheio: ${full} cm, vazio: ${empty} cm, pote: ${nextCapacity} g)`,
+            data: { sensor_dist_full: full, sensor_dist_empty: empty, tank_capacity_grams: nextCapacity }
           });
         }
       );
@@ -1871,6 +1892,266 @@ app.put('/api/schedules/bulk-active', authMiddleware, (req, res) => {
   );
 });
 
+// Ajuste rápido de dieta (+10% / -10%) em todos os horários do usuário
+app.post('/api/schedules/scale', authMiddleware, (req, res) => {
+  const factor = Number(req.body?.factor);
+  if (!Number.isFinite(factor) || factor < 0.5 || factor > 2.0 || factor === 1) {
+    return res.status(400).json({
+      success: false,
+      message: 'Fator de ajuste deve estar entre 0.5 e 2.0 (ex.: 0.9 para -10% ou 1.1 para +10%)'
+    });
+  }
+
+  db.all(
+    `SELECT s.id, s.amount, d.device_id
+     FROM schedules s
+     JOIN pets p ON s.pet_id = p.id
+     JOIN devices d ON s.device_id = d.id
+     WHERE p.user_id = ?`,
+    [req.userId],
+    (err, rows) => {
+      if (err) {
+        return res.status(500).json({ success: false, message: 'Erro ao ajustar horários' });
+      }
+      const list = rows || [];
+      if (list.length === 0) {
+        return res.json({ success: true, updated: 0, message: 'Nenhum horário para ajustar' });
+      }
+
+      const deviceIds = new Set();
+      let pending = list.length;
+      let failed = false;
+
+      list.forEach((row) => {
+        const nextAmount = Math.max(10, Math.min(500, Math.round(Number(row.amount || 50) * factor)));
+        if (row.device_id) deviceIds.add(row.device_id);
+        db.run('UPDATE schedules SET amount = ? WHERE id = ?', [nextAmount, row.id], (errUpd) => {
+          if (errUpd) failed = true;
+          pending--;
+          if (pending === 0) {
+            if (failed) {
+              return res.status(500).json({ success: false, message: 'Erro ao atualizar parte dos horários' });
+            }
+            deviceIds.forEach((devId) => enqueueDeviceCommand(devId, { command: 'sync' }));
+            const pct = Math.round((factor - 1) * 100);
+            res.json({
+              success: true,
+              updated: list.length,
+              message: `Horários ajustados em ${pct > 0 ? '+' : ''}${pct}% (${list.length} atualizado${list.length === 1 ? '' : 's'})`,
+            });
+          }
+        });
+      });
+    }
+  );
+});
+
+// ========================================
+// ALERTAS EXTERNOS (WEBHOOK / TELEGRAM) COM PROTEÇÃO ANTI-SSRF
+// ========================================
+
+function isPrivateIpAddress(host) {
+  const clean = String(host || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (clean === '::' || clean === '::1' || clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')) {
+    return true;
+  }
+  const v4 = clean.startsWith('::ffff:') ? clean.slice(7) : clean;
+  const parts = v4.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = parts;
+  return (
+    a === 0 || a === 10 || a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    a >= 224
+  );
+}
+
+function validateSafeAlertUrl(rawUrl) {
+  if (!rawUrl || !String(rawUrl).trim()) return '';
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl).trim());
+  } catch {
+    throw new Error('URL de webhook inválida');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('Webhook deve usar http ou https');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('URL de webhook não pode conter credenciais embutidas');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    !host || host === 'localhost' || host.endsWith('.localhost') ||
+    host.endsWith('.local') || host.endsWith('.internal') ||
+    /^\d+$/.test(host) || /^0x[0-9a-f]+$/i.test(host) ||
+    isPrivateIpAddress(host)
+  ) {
+    throw new Error('URL de webhook bloqueada (host interno ou IP privado)');
+  }
+  return parsed.toString();
+}
+
+async function dispatchExternalAlert(userId, title, message, meta = {}) {
+  return new Promise((resolve) => {
+    db.get(
+      'SELECT alert_webhook_url, alert_telegram_bot_token, alert_telegram_chat_id FROM users WHERE id = ?',
+      [userId],
+      async (err, user) => {
+        if (err || !user) return resolve({ sent: [] });
+        const sent = [];
+        const errors = [];
+
+        if (user.alert_webhook_url) {
+          try {
+            const safeUrl = validateSafeAlertUrl(user.alert_webhook_url);
+            const r = await fetch(safeUrl, {
+              method: 'POST',
+              redirect: 'error',
+              signal: AbortSignal.timeout(6000),
+              headers: { 'Content-Type': 'application/json', 'User-Agent': 'PetFeeder-Alerts/1.0' },
+              body: JSON.stringify({
+                source: 'petfeeder',
+                title,
+                message,
+                timestamp: new Date().toISOString(),
+                ...meta,
+              }),
+            });
+            if (r.ok) sent.push('webhook');
+            else errors.push(`webhook HTTP ${r.status}`);
+          } catch (e) {
+            errors.push(`webhook: ${e.message}`);
+          }
+        }
+
+        if (user.alert_telegram_bot_token && user.alert_telegram_chat_id) {
+          try {
+            const tgUrl = `https://api.telegram.org/bot${encodeURIComponent(user.alert_telegram_bot_token)}/sendMessage`;
+            const r = await fetch(tgUrl, {
+              method: 'POST',
+              signal: AbortSignal.timeout(6000),
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                chat_id: user.alert_telegram_chat_id,
+                text: `${title}\n${message}`,
+              }),
+            });
+            if (r.ok) sent.push('telegram');
+            else errors.push(`telegram HTTP ${r.status}`);
+          } catch (e) {
+            errors.push(`telegram: ${e.message}`);
+          }
+        }
+
+        resolve({ sent, errors });
+      }
+    );
+  });
+}
+
+app.get('/api/alerts/settings', authMiddleware, (req, res) => {
+  db.get(
+    'SELECT alert_webhook_url, alert_telegram_bot_token, alert_telegram_chat_id, alert_low_food_threshold FROM users WHERE id = ?',
+    [req.userId],
+    (err, row) => {
+      if (err) return res.status(500).json({ success: false, message: 'Erro ao carregar alertas' });
+      res.json({
+        success: true,
+        data: {
+          webhook_url: row?.alert_webhook_url || '',
+          telegram_chat_id: row?.alert_telegram_chat_id || '',
+          has_telegram_token: Boolean(row?.alert_telegram_bot_token),
+          low_food_threshold: Number(row?.alert_low_food_threshold) || 20,
+        },
+      });
+    }
+  );
+});
+
+app.put('/api/alerts/settings', authMiddleware, (req, res) => {
+  const body = req.body || {};
+  let safeWebhook = '';
+  try {
+    safeWebhook = validateSafeAlertUrl(body.webhook_url || '');
+  } catch (e) {
+    return res.status(400).json({ success: false, message: e.message });
+  }
+
+  const threshold = body.low_food_threshold !== undefined
+    ? Number(body.low_food_threshold)
+    : 20;
+  if (!Number.isInteger(threshold) || threshold < 5 || threshold > 80) {
+    return res.status(400).json({ success: false, message: 'Limite de alerta deve ser inteiro entre 5% e 80%' });
+  }
+
+  const chatId = String(body.telegram_chat_id || '').trim().slice(0, 64);
+  if (chatId && !/^-?\d+$|^@[a-zA-Z0-9_]{5,}$/.test(chatId)) {
+    return res.status(400).json({ success: false, message: 'Chat ID do Telegram inválido (use número ou @canal)' });
+  }
+
+  db.get('SELECT alert_telegram_bot_token FROM users WHERE id = ?', [req.userId], (errSel, cur) => {
+    if (errSel) return res.status(500).json({ success: false, message: 'Erro ao salvar alertas' });
+
+    let nextToken = cur?.alert_telegram_bot_token || null;
+    if (body.clear_telegram_token === true) {
+      nextToken = null;
+    } else if (typeof body.telegram_bot_token === 'string' && body.telegram_bot_token.trim()) {
+      const tok = body.telegram_bot_token.trim();
+      if (!/^\d+:[A-Za-z0-9_-]{20,}$/.test(tok)) {
+        return res.status(400).json({ success: false, message: 'Formato de Bot Token do Telegram inválido' });
+      }
+      nextToken = tok;
+    }
+
+    db.run(
+      `UPDATE users
+       SET alert_webhook_url = ?, alert_telegram_bot_token = ?, alert_telegram_chat_id = ?, alert_low_food_threshold = ?
+       WHERE id = ?`,
+      [safeWebhook || null, nextToken, chatId || null, threshold, req.userId],
+      (errUpd) => {
+        if (errUpd) return res.status(500).json({ success: false, message: 'Erro ao salvar alertas' });
+        res.json({
+          success: true,
+          message: 'Configurações de alerta salvas!',
+          data: {
+            webhook_url: safeWebhook,
+            telegram_chat_id: chatId,
+            has_telegram_token: Boolean(nextToken),
+            low_food_threshold: threshold,
+          },
+        });
+      }
+    );
+  });
+});
+
+app.post('/api/alerts/test', authMiddleware, async (req, res) => {
+  const result = await dispatchExternalAlert(
+    req.userId,
+    '🐾 PetFeeder — Teste de Alerta',
+    'Se você recebeu esta mensagem, os alertas externos estão configurados corretamente!',
+    { alert_type: 'test' }
+  );
+  if (result.sent.length === 0 && (result.errors || []).length === 0) {
+    return res.status(400).json({
+      success: false,
+      message: 'Configure ao menos um Webhook ou Telegram antes de testar.',
+    });
+  }
+  res.json({
+    success: result.sent.length > 0,
+    message:
+      result.sent.length > 0
+        ? `Alerta enviado via: ${result.sent.join(', ')}`
+        : `Falha ao enviar alerta: ${(result.errors || []).join('; ')}`,
+    data: result,
+  });
+});
+
 // Atualizar horário
 app.put('/api/schedules/:id', authMiddleware, (req, res) => {
   const scheduleId = req.params.id;
@@ -2157,6 +2438,14 @@ app.post('/api/devices/:deviceId/status', deviceAuth((r) => r.params.deviceId), 
 
         // Atualiza último alerta enviado
         lastFoodAlert.set(deviceId, { level: currentLevel, timestamp: Date.now() });
+
+        // Dispara também alerta externo (Webhook / Telegram) em background sem bloquear ESP32
+        void dispatchExternalAlert(
+          device.user_id,
+          alertType === 'critical' ? '🚨 PetFeeder — Ração acabando!' : '⚠️ PetFeeder — Nível de ração',
+          alertMessage,
+          { device_id: deviceId, device_name: deviceName, food_level: currentLevel, alert_type: alertType }
+        );
       } else if (currentLevel > 50 && lastAlert.level <= 50) {
         // Reabasteceu - reseta o rastreamento
         lastFoodAlert.set(deviceId, { level: currentLevel, timestamp: Date.now() });

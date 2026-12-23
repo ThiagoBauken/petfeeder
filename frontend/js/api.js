@@ -205,11 +205,15 @@ class APIClient {
     return this.request('POST', `/devices/${deviceId}/unjam`);
   }
 
-  async updateDeviceSensor(deviceId, sensorDistFull, sensorDistEmpty) {
-    return this.request('PUT', `/devices/${deviceId}/sensor`, {
+  async updateDeviceSensor(deviceId, sensorDistFull, sensorDistEmpty, tankCapacityGrams) {
+    const payload = {
       sensor_dist_full: sensorDistFull,
       sensor_dist_empty: sensorDistEmpty,
-    });
+    };
+    if (tankCapacityGrams !== undefined && tankCapacityGrams !== null) {
+      payload.tank_capacity_grams = tankCapacityGrams;
+    }
+    return this.request('PUT', `/devices/${deviceId}/sensor`, payload);
   }
 
   async checkDeviceLevel(deviceId) {
@@ -295,6 +299,22 @@ class APIClient {
 
   async bulkToggleSchedules(active) {
     return this.request('PUT', '/schedules/bulk-active', { active });
+  }
+
+  async scaleSchedules(factor) {
+    return this.request('POST', '/schedules/scale', { factor });
+  }
+
+  async getAlertSettings() {
+    return this.request('GET', '/alerts/settings');
+  }
+
+  async saveAlertSettings(data) {
+    return this.request('PUT', '/alerts/settings', data);
+  }
+
+  async testAlertSettings() {
+    return this.request('POST', '/alerts/test');
   }
 }
 

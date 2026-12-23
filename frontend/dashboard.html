@@ -234,6 +234,43 @@
                     <i class="fas fa-spinner fa-spin"></i> Carregando dispositivos...
                 </div>
             </div>
+
+            <!-- Alertas Externos (Webhook / Telegram) -->
+            <div class="card" style="margin-top: 20px;">
+                <h3><i class="fas fa-bell"></i> Alertas Externos (Webhook / Telegram)</h3>
+                <p style="color: #666; font-size: 13px; margin: 0 0 14px;">
+                    Receba avisos automáticos quando a ração estiver baixa.
+                </p>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label for="alertWebhookUrl">URL do Webhook (HTTPS):</label>
+                        <input type="url" id="alertWebhookUrl" placeholder="https://seu-endpoint.com/petfeeder">
+                    </div>
+                    <div class="form-group">
+                        <label for="alertLowThreshold">Alertar abaixo de (%):</label>
+                        <input type="number" id="alertLowThreshold" min="5" max="80" step="1" value="20">
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label for="alertTelegramToken">Telegram Bot Token (opcional):</label>
+                        <input type="password" id="alertTelegramToken" placeholder="Deixe vazio para manter atual" autocomplete="off">
+                        <small id="alertTelegramTokenHint" style="color: #666; font-size: 11px;"></small>
+                    </div>
+                    <div class="form-group">
+                        <label for="alertTelegramChatId">Telegram Chat ID:</label>
+                        <input type="text" id="alertTelegramChatId" placeholder="Ex.: 123456789">
+                    </div>
+                </div>
+                <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 8px;">
+                    <button type="button" class="btn btn-primary btn-sm" onclick="saveAlertSettings()">
+                        <i class="fas fa-save"></i> Salvar Alertas
+                    </button>
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="testAlertSettings()">
+                        <i class="fas fa-paper-plane"></i> Enviar Teste
+                    </button>
+                </div>
+            </div>
         </div>
     </div>
 
@@ -780,6 +817,12 @@
                     </div>
                     <div class="help-text">Distância do sensor até o fundo vazio do reservatório (maior número).</div>
                 </div>
+            </div>
+
+            <div class="form-group" style="margin-top: 12px;">
+                <label for="sensorTankCapacity">Capacidade total do reservatório (g):</label>
+                <input type="number" id="sensorTankCapacity" min="200" max="10000" step="50" value="1500">
+                <div class="help-text">Usado para calcular quantos dias de ração restam no Dashboard (ex.: 1500g = 1,5 kg).</div>
             </div>
 
             <div id="sensorPreviewBox" class="sensor-preview-box">

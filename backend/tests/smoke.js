@@ -354,6 +354,42 @@ async function j(method, path, body, headers = {}) {
   ok(csvText.includes('Data/Hora (ISO),Pet,Dispositivo,Quantidade (g),Origem'), 'CSV contém cabeçalho esperado');
   ok(csvText.split(/\r?\n/).filter(Boolean).length >= 2, 'CSV contém registros reais de alimentação');
 
+  section('Capacidade do pote, dieta ±10% e alertas externos (anti-SSRF)');
+  r = await j('PUT', `/api/devices/${devAId}/sensor`, {
+    sensor_dist_full: 5,
+    sensor_dist_empty: 42,
+    tank_capacity_grams: 2400,
+  }, auth);
+  ok(r.status === 200 && r.data?.data?.tank_capacity_grams === 2400, 'salva tank_capacity_grams no sensor');
+  r = await j('GET', '/api/devices', undefined, auth);
+  const devAfterCap = (r.data?.data || []).find(d => d.id === devAId);
+  ok(devAfterCap?.tank_capacity_grams === 2400, 'GET /api/devices retorna tank_capacity_grams calibrado');
+
+  r = await j('POST', '/api/schedules/scale', { factor: 1.1 }, auth);
+  ok(r.status === 200 && r.data?.success && r.data.updated >= 1, 'POST /api/schedules/scale (+10%) atualiza horários');
+  r = await j('POST', '/api/schedules/scale', { factor: 5 }, auth);
+  ok(r.status === 400, 'fator de escala absurdo -> 400');
+
+  r = await j('PUT', '/api/alerts/settings', { webhook_url: 'http://127.0.0.1:3000/internal' }, auth);
+  ok(r.status === 400, 'alerta webhook loopback bloqueado por anti-SSRF -> 400');
+  r = await j('PUT', '/api/alerts/settings', { webhook_url: 'http://169.254.169.254/latest/meta-data/' }, auth);
+  ok(r.status === 400, 'alerta webhook metadata cloud bloqueado por anti-SSRF -> 400');
+  r = await j('PUT', '/api/alerts/settings', {
+    webhook_url: 'https://hooks.example.com/petfeeder',
+    telegram_bot_token: '123456789:AABBCCDDEEFFGGHHIIJJKKLLMMNNOOPPQQR',
+    telegram_chat_id: '987654321',
+    low_food_threshold: 25,
+  }, auth);
+  ok(r.status === 200 && r.data?.data?.has_telegram_token === true, 'salva alerta webhook + Telegram válido');
+  r = await j('GET', '/api/alerts/settings', undefined, auth);
+  ok(
+    r.status === 200 &&
+      r.data?.data?.has_telegram_token === true &&
+      r.data?.data?.telegram_bot_token === undefined &&
+      r.data?.data?.low_food_threshold === 25,
+    'GET /api/alerts/settings mascara token e retorna threshold salvo'
+  );
+
   section('Cabeçalhos de segurança');
   const headRes = await fetch(BASE + '/health');
   const csp = headRes.headers.get('content-security-policy');

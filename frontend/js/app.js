@@ -137,6 +137,7 @@ async function loadAllData() {
         loadSchedules(),
         loadHistory(),
         loadTodayHistory(),
+        loadAlertSettings(),
     ]);
     // Re-renderiza cards do dashboard com histórico de hoje + próximos horários + autonomia já carregados
     renderPetCards();
@@ -452,25 +453,21 @@ function updateDeviceStatus(deviceId, status) {
 // ou da soma das metas diárias dos pets vinculados.
 function estimateDeviceDailyGrams(device) {
     const devSchedules = (state.schedules || []).filter(
-        s => (s.device_id === device.id || s.device_id === device.device_id) && (s.enabled === 1 || s.enabled === true)
+        s => (s.device_id === device.id || s.device_id === device.device_id) && (s.active === 1 || s.active === true)
     );
     if (devSchedules.length > 0) {
         let weeklyGrams = 0;
         for (const s of devSchedules) {
-            let daysCount = 7;
-            if (Array.isArray(s.days) && s.days.length > 0) {
-                daysCount = s.days.length;
-            } else if (typeof s.days_of_week === 'string' && s.days_of_week.trim()) {
-                const parsed = s.days_of_week.split(',').filter(Boolean);
-                if (parsed.length > 0) daysCount = parsed.length;
-            }
-            weeklyGrams += Number(s.amount || 0) * Math.min(7, daysCount);
+            const dayFlags = [s.monday, s.tuesday, s.wednesday, s.thursday, s.friday, s.saturday, s.sunday];
+            const activeDays = dayFlags.filter(Boolean).length;
+            const daysCount = activeDays > 0 ? activeDays : 7;
+            weeklyGrams += Number(s.amount || 0) * daysCount;
         }
         return Math.round(weeklyGrams / 7);
     }
 
     const devPets = (state.pets || []).filter(p => p.device_id === device.id || p.device_id === device.device_id);
-    return Math.round(devPets.reduce((sum, p) => sum + Number(p.daily_goal || 0), 0));
+    return Math.round(devPets.reduce((sum, p) => sum + Number(p.daily_amount || p.daily_goal || 0), 0));
 }
 
 // Render food levels for all devices
@@ -503,17 +500,18 @@ function renderFoodLevels() {
         const distText = distCm !== null ? ` (${distCm.toLocaleString('pt-BR', { maximumFractionDigits: 1 })} cm)` : '';
         const lastSeen = status.lastSeen ? formatTimeAgo(status.lastSeen) : 'Nunca';
 
+        const tankCapacityG = safeNumber(device.tank_capacity_grams, 200, 10000) || DEFAULT_TANK_CAPACITY_G;
         const dailyGrams = estimateDeviceDailyGrams(device);
         let autonomyHtml = '';
         if (dailyGrams > 0 && level !== null) {
-            const estRemainingG = Math.round((level / 100) * DEFAULT_TANK_CAPACITY_G);
+            const estRemainingG = Math.round((level / 100) * tankCapacityG);
             const estDays = estRemainingG / dailyGrams;
             const daysText = estDays < 1 ? 'menos de 1 dia' : `~${Math.round(estDays)} ${Math.round(estDays) === 1 ? 'dia' : 'dias'}`;
             const warnClass = estDays < 2 ? 'autonomy-low' : 'autonomy-ok';
             autonomyHtml = `
-                <div class="food-autonomy ${warnClass}" title="Estimativa com base em reservatório de ${DEFAULT_TANK_CAPACITY_G}g e rotina de ${dailyGrams}g/dia">
+                <div class="food-autonomy ${warnClass}" title="Estimativa com base no reservatório calibrado (${tankCapacityG}g) e rotina de ${dailyGrams}g/dia">
                     <i class="fas fa-hourglass-half"></i>
-                    <span>Rotina: <strong>${dailyGrams}g/dia</strong> · Autonomia estimada: <strong>${daysText}</strong></span>
+                    <span>Rotina: <strong>${dailyGrams}g/dia</strong> · Restam ~<strong>${estRemainingG}g</strong> (<strong>${daysText}</strong>)</span>
                 </div>
             `;
         } else if (dailyGrams > 0) {
@@ -820,6 +818,12 @@ function renderSchedulesList() {
                     <span>Selecionar todos (${sortedSchedules.length})</span>
                 </label>
                 <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                    <button class="btn btn-sm btn-secondary" onclick="scaleAllSchedules(0.9)" title="Reduzir todas as porções programadas em 10%">
+                        <i class="fas fa-minus"></i> Dieta -10%
+                    </button>
+                    <button class="btn btn-sm btn-secondary" onclick="scaleAllSchedules(1.1)" title="Aumentar todas as porções programadas em 10%">
+                        <i class="fas fa-plus"></i> Dieta +10%
+                    </button>
                     <button class="btn btn-sm btn-secondary" onclick="toggleAllSchedulesActive(${!anyActive})" title="${anyActive ? 'Pausar todos os horários (ex.: viagem)' : 'Reativar todos os horários'}">
                         <i class="fas fa-${anyActive ? 'pause' : 'play'}"></i> ${anyActive ? 'Pausar todos' : 'Ativar todos'}
                     </button>
@@ -2116,6 +2120,8 @@ function showSensorModal(deviceId) {
     document.getElementById('sensorDeviceStatus').textContent = isOnline ? 'Online' : 'Offline';
     document.getElementById('sensorDistFull').value = String(device.sensor_dist_full ?? 3);
     document.getElementById('sensorDistEmpty').value = String(device.sensor_dist_empty ?? 30);
+    const capEl = document.getElementById('sensorTankCapacity');
+    if (capEl) capEl.value = String(device.tank_capacity_grams ?? 1500);
 
     const readBtn = document.getElementById('sensorReadNowBtn');
     if (readBtn) {
@@ -2161,6 +2167,8 @@ function useLiveSensorDistance(target) {
 function resetSensorDefaults() {
     document.getElementById('sensorDistFull').value = '3';
     document.getElementById('sensorDistEmpty').value = '30';
+    const capEl = document.getElementById('sensorTankCapacity');
+    if (capEl) capEl.value = '1500';
     updateSensorPreview();
 }
 
@@ -2168,6 +2176,8 @@ async function saveSensorCalibration() {
     const deviceId = parseInt(document.getElementById('sensorDeviceId').value);
     const full = Math.round(Number(document.getElementById('sensorDistFull').value));
     const empty = Math.round(Number(document.getElementById('sensorDistEmpty').value));
+    const capEl = document.getElementById('sensorTankCapacity');
+    const capacity = capEl ? Math.round(Number(capEl.value)) : 1500;
 
     if (!Number.isInteger(full) || !Number.isInteger(empty) || full < 2 || empty > 200) {
         showToast('Use distâncias inteiras entre 2 e 200 cm', 'error');
@@ -2177,17 +2187,23 @@ async function saveSensorCalibration() {
         showToast('A distância de reservatório VAZIO precisa ser pelo menos 3 cm maior que CHEIO', 'error');
         return;
     }
+    if (!Number.isInteger(capacity) || capacity < 200 || capacity > 10000) {
+        showToast('Capacidade do reservatório deve ficar entre 200 e 10000 g', 'error');
+        return;
+    }
 
     try {
-        const result = await api.updateDeviceSensor(deviceId, full, empty);
+        const result = await api.updateDeviceSensor(deviceId, full, empty, capacity);
         if (result.success) {
             const device = state.devices.find(d => d.id === deviceId);
             if (device) {
                 device.sensor_dist_full = full;
                 device.sensor_dist_empty = empty;
+                device.tank_capacity_grams = capacity;
             }
             renderDevicesList();
-            showToast(`Sensor calibrado (${full}–${empty} cm)! Sincronizando com o ESP32...`, 'success');
+            renderFoodLevels();
+            showToast(`Sensor calibrado (${full}–${empty} cm · pote ${capacity}g)!`, 'success');
             closeAllModals();
         } else {
             showToast(result.message || 'Erro ao salvar sensor', 'error');
@@ -2195,6 +2211,79 @@ async function saveSensorCalibration() {
     } catch (error) {
         console.error('Save sensor error:', error);
         showToast(error.message || 'Erro ao salvar calibração do sensor', 'error');
+    }
+}
+
+async function scaleAllSchedules(factor) {
+    const label = factor > 1 ? '+10%' : '-10%';
+    if (!confirm(`Ajustar a quantidade de todos os horários programados em ${label}?`)) return;
+    try {
+        const res = await api.scaleSchedules(factor);
+        if (res.success) {
+            showToast(res.message || `Dieta ajustada em ${label}!`, 'success');
+            await loadSchedules();
+            renderFoodLevels();
+        } else {
+            showToast(res.message || 'Erro ao ajustar dieta', 'error');
+        }
+    } catch (err) {
+        showToast(err.message || 'Erro ao ajustar dieta', 'error');
+    }
+}
+
+async function loadAlertSettings() {
+    try {
+        const res = await api.getAlertSettings();
+        if (!res.success || !res.data) return;
+        const urlEl = document.getElementById('alertWebhookUrl');
+        const thrEl = document.getElementById('alertLowThreshold');
+        const chatEl = document.getElementById('alertTelegramChatId');
+        const hintEl = document.getElementById('alertTelegramTokenHint');
+        if (urlEl) urlEl.value = res.data.webhook_url || '';
+        if (thrEl) thrEl.value = String(res.data.low_food_threshold || 20);
+        if (chatEl) chatEl.value = res.data.telegram_chat_id || '';
+        if (hintEl) {
+            hintEl.textContent = res.data.has_telegram_token
+                ? '✓ Token já configurado (deixe em branco para manter).'
+                : 'Opcional: informe token de um bot do @BotFather.';
+        }
+    } catch {
+        // silencioso no boot
+    }
+}
+
+async function saveAlertSettings() {
+    const webhook_url = document.getElementById('alertWebhookUrl')?.value?.trim() || '';
+    const low_food_threshold = parseInt(document.getElementById('alertLowThreshold')?.value || '20', 10);
+    const telegram_bot_token = document.getElementById('alertTelegramToken')?.value?.trim() || '';
+    const telegram_chat_id = document.getElementById('alertTelegramChatId')?.value?.trim() || '';
+
+    try {
+        const res = await api.saveAlertSettings({
+            webhook_url,
+            low_food_threshold,
+            telegram_bot_token: telegram_bot_token || undefined,
+            telegram_chat_id,
+        });
+        if (res.success) {
+            const tokEl = document.getElementById('alertTelegramToken');
+            if (tokEl) tokEl.value = '';
+            await loadAlertSettings();
+            showToast(res.message || 'Alertas salvos!', 'success');
+        } else {
+            showToast(res.message || 'Erro ao salvar alertas', 'error');
+        }
+    } catch (err) {
+        showToast(err.message || 'Erro ao salvar alertas', 'error');
+    }
+}
+
+async function testAlertSettings() {
+    try {
+        const res = await api.testAlertSettings();
+        showToast(res.message || 'Teste disparado!', res.success ? 'success' : 'warning');
+    } catch (err) {
+        showToast(err.message || 'Erro ao enviar teste de alerta', 'error');
     }
 }
 
